@@ -2738,6 +2738,7 @@ VK_IMPORT_DEVICE
 
 			case ErrorState::DescriptorCreated:
 				m_uniformScratchBuffer.destroy();
+				destroyStagingOverflow();
 
 				for (uint32_t ii = 0; ii < m_maxFrameLatency; ++ii)
 				{
@@ -2809,6 +2810,7 @@ VK_IMPORT_DEVICE
 			m_imageViewCache.invalidate();
 
 			m_uniformScratchBuffer.destroy();
+			destroyStagingOverflow();
 
 			for (uint32_t ii = 0; ii < m_maxFrameLatency; ++ii)
 			{
@@ -2830,6 +2832,7 @@ VK_IMPORT_DEVICE
 			m_cmd.shutdown();
 
 			m_memoryLru.evictAll();
+			m_memoryBlockPool.destroy();
 
 			vkDestroy(m_pipelineCache);
 			vkDestroy(m_lowLatencySemaphore);
@@ -5804,15 +5807,28 @@ VK_IMPORT_DEVICE
 			// can be desirable when memory mapping the allocation. A memory allocation
 			// can only be mapped once. So handing out multiple subregions of one bigger
 			// allocation can lead to problems, when they get mapped multiple times.
-			// Right now, with the LRU system, we are still only handing out the full
-			// memory allocation, and never subregions of it, so it's impossible right
-			// now to map a single allocation multiple times.
-			// The argument is there to indicate this, but it's ignored right now, for the above
-			// reason: any cached memory is fine, as long as we don't partition it.
-			BX_UNUSED(_forcePrivateDeviceAllocation);
+			// Only device-local, never host-visible, requests are partitioned (from
+			// m_memoryBlockPool); the LRU cache still hands out whole allocations.
 			{
-				// Check LRU cache.
 				int memoryType = selectMemoryType(requirements->memoryTypeBits, propertyFlags, 0);
+
+				// Device-local buffers and images share large blocks (OpenSLRR). Host
+				// visible memory keeps its own allocation, since bgfx maps it.
+				if (!_forcePrivateDeviceAllocation
+				&&  0 == (propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+				&&  0 <= memoryType
+				&&  requirements->size <= MemoryBlockPoolVK::kMaxSubAllocSize
+				&&  m_memoryBlockPool.alloc(
+					  bx::narrowCast<uint32_t>(requirements->size)
+					, bx::narrowCast<uint32_t>(requirements->alignment)
+					, memoryType
+					, memory
+					) )
+				{
+					return VK_SUCCESS;
+				}
+
+				// Check LRU cache.
 				bool found = m_memoryLru.find(bx::narrowCast<uint32_t>(requirements->size), memoryType, memory);
 				if (found)
 				{
@@ -5841,6 +5857,7 @@ VK_IMPORT_DEVICE
 					memory->memoryTypeIndex = searchIndex;
 					memory->size = bx::narrowCast<uint32_t>(ma.allocationSize);
 					memory->offset = 0;
+					memory->blockIndex = -1;
 					result = vkAllocateMemory(m_device, &ma, m_allocatorCb, &memory->mem);
 				}
 			}
@@ -5935,33 +5952,65 @@ VK_IMPORT_DEVICE
 			BGFX_PROFILER_SCOPE("RendererContextVK::allocFromScratchStagingBuffer", kColorResource);
 
 			StagingBufferVK result;
-			StagingScratchBufferVK& scratch = m_scratchStagingBuffer[m_cmd.m_currentFrameInFlight];
+			const uint32_t frame = m_cmd.m_currentFrameInFlight;
+			StagingScratchBufferVK* scratch = &m_scratchStagingBuffer[frame];
 
 			if (_size <= BGFX_CONFIG_MAX_STAGING_SCRATCH_BUFFER_SIZE)
 			{
-				const uint32_t scratchOffset = scratch.alloc(_size, _align);
+				uint32_t scratchOffset = scratch->alloc(_size, _align);
 
-				if (UINT32_MAX != scratchOffset)
+				// The frame's scratch buffer is full: continue in overflow chunks,
+				// kept for later frames, instead of a host buffer per upload
+				// (OpenSLRR).
+				stl::vector<StagingScratchBufferVK*>& overflow = m_stagingOverflow[frame];
+				uint32_t& numUsed = m_stagingOverflowUsed[frame];
+
+				while (UINT32_MAX == scratchOffset)
 				{
-					result.m_isFromScratch = true;
-					result.m_deviceMem = scratch.m_deviceMem;
-					result.m_size   = _size;
-					result.m_offset = scratchOffset;
-					result.m_buffer = scratch.m_buffer;
-					result.m_data   = scratch.m_data + result.m_offset;
-
-					if (_data != NULL)
+					if (0 < numUsed)
 					{
-						BGFX_PROFILER_SCOPE("copy to scratch", kColorResource);
+						scratch = overflow[numUsed - 1];
+						scratchOffset = scratch->alloc(_size, _align);
 
-						bx::memCopy(result.m_data, _data, _size);
+						if (UINT32_MAX != scratchOffset)
+						{
+							break;
+						}
 					}
 
-					return result;
+					if (numUsed == overflow.size() )
+					{
+						BGFX_PROFILER_SCOPE("create staging overflow chunk", kColorResource);
+
+						StagingScratchBufferVK* chunk = BX_NEW(g_allocator, StagingScratchBufferVK);
+						chunk->createStaging(
+							  kStagingOverflowChunkSize
+							, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+							);
+						overflow.push_back(chunk);
+					}
+
+					++numUsed;
 				}
+
+				result.m_isFromScratch = true;
+				result.m_deviceMem = scratch->m_deviceMem;
+				result.m_size   = _size;
+				result.m_offset = scratchOffset;
+				result.m_buffer = scratch->m_buffer;
+				result.m_data   = scratch->m_data + result.m_offset;
+
+				if (_data != NULL)
+				{
+					BGFX_PROFILER_SCOPE("copy to scratch", kColorResource);
+
+					bx::memCopy(result.m_data, _data, _size);
+				}
+
+				return result;
 			}
 
-			// Not enough space or too big, we will create a new staging buffer on the spot.
+			// Too big, we will create a new staging buffer on the spot.
 			VK_CHECK(createStagingBuffer(_size, &result.m_buffer, &result.m_deviceMem, _data) );
 
 			result.m_isFromScratch = false;
@@ -5970,6 +6019,57 @@ VK_IMPORT_DEVICE
 			result.m_data          = NULL;
 
 			return result;
+		}
+
+		// Flushes and rewinds the staging overflow chunks of the frame being
+		// submitted; frees chunks a frame slot has not needed for a while.
+		void flushStagingOverflow(uint32_t _frame)
+		{
+			stl::vector<StagingScratchBufferVK*>& overflow = m_stagingOverflow[_frame];
+			uint32_t& numUsed = m_stagingOverflowUsed[_frame];
+
+			for (uint32_t ii = 0; ii < numUsed; ++ii)
+			{
+				overflow[ii]->flush();
+			}
+
+			if (numUsed < overflow.size() )
+			{
+				if (++m_stagingOverflowIdle[_frame] >= kStagingOverflowKeepFrames)
+				{
+					while (numUsed < overflow.size() )
+					{
+						StagingScratchBufferVK* chunk = overflow.back();
+						overflow.pop_back();
+						chunk->destroy();
+						bx::deleteObject(g_allocator, chunk);
+					}
+
+					m_stagingOverflowIdle[_frame] = 0;
+				}
+			}
+			else
+			{
+				m_stagingOverflowIdle[_frame] = 0;
+			}
+
+			numUsed = 0;
+		}
+
+		void destroyStagingOverflow()
+		{
+			for (uint32_t ii = 0; ii < BGFX_CONFIG_MAX_FRAME_LATENCY; ++ii)
+			{
+				for (StagingScratchBufferVK* chunk : m_stagingOverflow[ii])
+				{
+					chunk->destroy();
+					bx::deleteObject(g_allocator, chunk);
+				}
+
+				m_stagingOverflow[ii].clear();
+				m_stagingOverflowUsed[ii] = 0;
+				m_stagingOverflowIdle[ii] = 0;
+			}
 		}
 
 		VkResult createReadbackBuffer(uint32_t _size, ::VkBuffer* _buffer, DeviceMemoryAllocationVK* _memory)
@@ -6009,10 +6109,20 @@ VK_IMPORT_DEVICE
 		int64_t m_presentElapsed;
 
 		MemoryLruVK m_memoryLru;
+		MemoryBlockPoolVK m_memoryBlockPool;
 		int64_t m_heapAllocated[VK_MAX_MEMORY_HEAPS] = {};
 
 		ChunkedScratchBufferVK m_uniformScratchBuffer;
 		StagingScratchBufferVK m_scratchStagingBuffer[BGFX_CONFIG_MAX_FRAME_LATENCY];
+
+		static constexpr uint32_t kStagingOverflowChunkSize  = BGFX_CONFIG_MAX_SCRATCH_STAGING_BUFFER_PER_FRAME_SIZE > BGFX_CONFIG_MAX_STAGING_SCRATCH_BUFFER_SIZE
+			? BGFX_CONFIG_MAX_SCRATCH_STAGING_BUFFER_PER_FRAME_SIZE
+			: BGFX_CONFIG_MAX_STAGING_SCRATCH_BUFFER_SIZE
+			;
+		static constexpr uint32_t kStagingOverflowKeepFrames = 300;
+		stl::vector<StagingScratchBufferVK*> m_stagingOverflow[BGFX_CONFIG_MAX_FRAME_LATENCY];
+		uint32_t m_stagingOverflowUsed[BGFX_CONFIG_MAX_FRAME_LATENCY] = {};
+		uint32_t m_stagingOverflowIdle[BGFX_CONFIG_MAX_FRAME_LATENCY] = {};
 
 		uint32_t        m_maxFrameLatency;
 		CommandQueueVK  m_cmd;
@@ -6399,7 +6509,229 @@ VK_DESTROY
 		totalSizeCached = 0;
 	}
 
-	void StagingScratchBufferVK::create(uint32_t _size, uint32_t _count, VkBufferUsageFlags usage, uint32_t _align)
+	bool MemoryBlockPoolVK::alloc(uint32_t _size, uint32_t _align, int32_t _memoryTypeIndex, DeviceMemoryAllocationVK* _alloc)
+	{
+		BGFX_PROFILER_SCOPE("MemoryBlockPoolVK::alloc", kColorResource);
+
+		// Rounding every offset and size to bufferImageGranularity keeps linear
+		// buffers and optimal images that share a block off each other's pages.
+		const uint32_t granularity = bx::max<uint32_t>(1, uint32_t(s_renderVK->m_deviceProperties.limits.bufferImageGranularity) );
+		const uint32_t align = bx::max<uint32_t>(1, bx::max(_align, granularity) );
+		const uint32_t size  = bx::strideAlign(bx::max<uint32_t>(1, _size), granularity);
+
+		int32_t freeSlot = -1;
+
+		for (uint32_t bb = 0, num = blocks.size(); bb < num; ++bb)
+		{
+			Block* block = blocks[bb];
+
+			if (NULL == block)
+			{
+				freeSlot = int32_t(bb);
+				continue;
+			}
+
+			if (block->memoryTypeIndex != _memoryTypeIndex
+			||  block->size - block->used < size)
+			{
+				continue;
+			}
+
+			// First fit.
+			for (uint32_t ii = 0, numFree = block->free.size(); ii < numFree; ++ii)
+			{
+				Range& range = block->free[ii];
+				const uint32_t end    = range.offset + range.size;
+				const uint32_t offset = bx::strideAlign(range.offset, align);
+
+				if (offset > end
+				||  size > end - offset)
+				{
+					continue;
+				}
+
+				const Range before = { range.offset, offset - range.offset };
+				const Range after  = { offset + size, end - offset - size };
+
+				if (0 < before.size)
+				{
+					range = before;
+
+					if (0 < after.size)
+					{
+						block->free.insert(block->free.begin() + ii + 1, after);
+					}
+				}
+				else if (0 < after.size)
+				{
+					range = after;
+				}
+				else
+				{
+					block->free.erase(block->free.begin() + ii);
+				}
+
+				block->used += size;
+
+				_alloc->mem             = block->mem;
+				_alloc->offset          = offset;
+				_alloc->size            = size;
+				_alloc->memoryTypeIndex = _memoryTypeIndex;
+				_alloc->blockIndex      = int32_t(bb);
+				return true;
+			}
+		}
+
+		VkMemoryAllocateInfo ma;
+		ma.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		ma.pNext           = NULL;
+		ma.allocationSize  = kBlockSize;
+		ma.memoryTypeIndex = uint32_t(_memoryTypeIndex);
+
+		VkDeviceMemory mem = VK_NULL_HANDLE;
+		VkResult result;
+		{
+			BGFX_PROFILER_SCOPE("vkAllocateMemory", kColorResource);
+			result = vkAllocateMemory(s_renderVK->m_device, &ma, s_renderVK->m_allocatorCb, &mem);
+		}
+
+		if (VK_SUCCESS != result)
+		{
+			// Out of device memory for a whole block: the caller falls back to a
+			// dedicated allocation of the exact size.
+			return false;
+		}
+
+		s_renderVK->m_heapAllocated[s_renderVK->m_memoryProperties.memoryTypes[_memoryTypeIndex].heapIndex] += kBlockSize;
+
+		Block* block = BX_NEW(g_allocator, Block);
+		block->mem             = mem;
+		block->memoryTypeIndex = _memoryTypeIndex;
+		block->size            = kBlockSize;
+		block->used            = size;
+
+		if (size < kBlockSize)
+		{
+			const Range rest = { size, kBlockSize - size };
+			block->free.push_back(rest);
+		}
+
+		if (0 > freeSlot)
+		{
+			freeSlot = int32_t(blocks.size() );
+			blocks.push_back(block);
+		}
+		else
+		{
+			blocks[freeSlot] = block;
+		}
+
+		_alloc->mem             = mem;
+		_alloc->offset          = 0;
+		_alloc->size            = size;
+		_alloc->memoryTypeIndex = _memoryTypeIndex;
+		_alloc->blockIndex      = freeSlot;
+		return true;
+	}
+
+	void MemoryBlockPoolVK::free(const DeviceMemoryAllocationVK& _alloc)
+	{
+		BX_ASSERT(0 <= _alloc.blockIndex && uint32_t(_alloc.blockIndex) < blocks.size(), "Invalid memory block %d.", _alloc.blockIndex);
+
+		Block* block = blocks[_alloc.blockIndex];
+		BX_ASSERT(NULL != block && block->mem == _alloc.mem, "Memory block %d does not match.", _alloc.blockIndex);
+
+		// Insert the range at its offset and merge it with its neighbours.
+		uint32_t lo = 0;
+		uint32_t hi = block->free.size();
+
+		while (lo < hi)
+		{
+			const uint32_t mid = (lo + hi) / 2;
+
+			if (block->free[mid].offset < _alloc.offset)
+			{
+				lo = mid + 1;
+			}
+			else
+			{
+				hi = mid;
+			}
+		}
+
+		const bool mergePrev = 0 < lo
+			&& block->free[lo - 1].offset + block->free[lo - 1].size == _alloc.offset
+			;
+		const bool mergeNext = lo < block->free.size()
+			&& _alloc.offset + _alloc.size == block->free[lo].offset
+			;
+
+		if (mergePrev && mergeNext)
+		{
+			block->free[lo - 1].size += _alloc.size + block->free[lo].size;
+			block->free.erase(block->free.begin() + lo);
+		}
+		else if (mergePrev)
+		{
+			block->free[lo - 1].size += _alloc.size;
+		}
+		else if (mergeNext)
+		{
+			block->free[lo].offset = _alloc.offset;
+			block->free[lo].size  += _alloc.size;
+		}
+		else
+		{
+			const Range range = { _alloc.offset, _alloc.size };
+			block->free.insert(block->free.begin() + lo, range);
+		}
+
+		BX_ASSERT(block->used >= _alloc.size, "Memory block %d badly counted.", _alloc.blockIndex);
+		block->used -= _alloc.size;
+
+		if (0 != block->used)
+		{
+			return;
+		}
+
+		// Keep one empty block per memory type for the next resources, free the
+		// others. Called once the GPU no longer uses the range (consume).
+		for (uint32_t bb = 0, num = blocks.size(); bb < num; ++bb)
+		{
+			const Block* other = blocks[bb];
+
+			if (NULL != other
+			&&  other != block
+			&&  0 == other->used
+			&&  other->memoryTypeIndex == block->memoryTypeIndex)
+			{
+				s_renderVK->m_heapAllocated[s_renderVK->m_memoryProperties.memoryTypes[block->memoryTypeIndex].heapIndex] -= block->size;
+				vkFreeMemory(s_renderVK->m_device, block->mem, s_renderVK->m_allocatorCb);
+				bx::deleteObject(g_allocator, block);
+				blocks[_alloc.blockIndex] = NULL;
+				return;
+			}
+		}
+	}
+
+	void MemoryBlockPoolVK::destroy()
+	{
+		for (uint32_t bb = 0, num = blocks.size(); bb < num; ++bb)
+		{
+			Block* block = blocks[bb];
+
+			if (NULL != block)
+			{
+				s_renderVK->m_heapAllocated[s_renderVK->m_memoryProperties.memoryTypes[block->memoryTypeIndex].heapIndex] -= block->size;
+				vkFreeMemory(s_renderVK->m_device, block->mem, s_renderVK->m_allocatorCb);
+				bx::deleteObject(g_allocator, block);
+			}
+		}
+
+		blocks.clear();
+	}
+
+	void StagingScratchBufferVK::create(uint32_t _size, uint32_t _count, VkBufferUsageFlags usage, uint32_t _align, VkMemoryPropertyFlags _flags)
 	{
 		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
 		const VkDevice device = s_renderVK->m_device;
@@ -6431,12 +6763,12 @@ VK_DESTROY
 			, &mr
 			);
 
-		VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		VkMemoryPropertyFlags flags = _flags;
 		VkResult result = s_renderVK->allocateMemory(&mr, flags, &m_deviceMem, true);
 
 		if (VK_SUCCESS != result)
 		{
-			flags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			flags &= ~(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 			VK_CHECK(s_renderVK->allocateMemory(&mr, flags, &m_deviceMem, true) );
 		}
 
@@ -6457,12 +6789,12 @@ VK_DESTROY
 		create(_size, _count, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, align);
 	}
 
-	void StagingScratchBufferVK::createStaging(uint32_t _size)
+	void StagingScratchBufferVK::createStaging(uint32_t _size, VkMemoryPropertyFlags _flags)
 	{
 		const VkPhysicalDeviceLimits& deviceLimits = s_renderVK->m_deviceProperties.limits;
 		const uint32_t align = uint32_t(deviceLimits.optimalBufferCopyOffsetAlignment);
 
-		create(_size, 1, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, align);
+		create(_size, 1, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, align, _flags);
 	}
 
 	void StagingScratchBufferVK::destroy()
@@ -11026,7 +11358,14 @@ VK_DESTROY
 
 		for (DeviceMemoryAllocationVK& alloc : m_recycleAllocs[m_consumeIndex])
 		{
-			s_renderVK->m_memoryLru.recycle(alloc);
+			if (0 <= alloc.blockIndex)
+			{
+				s_renderVK->m_memoryBlockPool.free(alloc);
+			}
+			else
+			{
+				s_renderVK->m_memoryLru.recycle(alloc);
+			}
 		}
 
 		m_recycleAllocs[m_consumeIndex].clear();
@@ -12899,6 +13238,7 @@ VK_DESTROY
 		{
 			BGFX_PROFILER_SCOPE("stagingScratchBuffer::flush", kColorResource);
 			stagingScratchBuffer.flush();
+			flushStagingOverflow(uint32_t(&stagingScratchBuffer - m_scratchStagingBuffer) );
 		}
 
 		if (!_render->m_flush)

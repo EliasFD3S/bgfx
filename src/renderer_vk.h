@@ -386,6 +386,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 			, offset(0)
 			, size(0)
 			, memoryTypeIndex(0)
+			, blockIndex(-1)
 		{
 		}
 
@@ -393,6 +394,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		uint32_t offset;
 		uint32_t size;
 		int32_t memoryTypeIndex;
+		int32_t blockIndex; // Index in MemoryBlockPoolVK::blocks, or -1 for a dedicated allocation.
 	};
 
 	struct MemoryLruVK
@@ -412,6 +414,37 @@ VK_DESTROY_FUNC(DescriptorSet);
 		void recycle(DeviceMemoryAllocationVK &_alloc);
 		bool find(uint32_t _size, int32_t _memoryTypeIndex, DeviceMemoryAllocationVK *_alloc);
 		void evictAll();
+	};
+
+	// Sub-allocates device-local memory for buffers and images from large
+	// blocks, so creating a resource does not call vkAllocateMemory. Host
+	// visible memory is never sub-allocated: bgfx maps those allocations, and a
+	// VkDeviceMemory can be mapped only once at a time.
+	struct MemoryBlockPoolVK
+	{
+		static constexpr uint32_t kBlockSize       = 64 << 20;
+		static constexpr uint32_t kMaxSubAllocSize = 16 << 20;
+
+		struct Range
+		{
+			uint32_t offset;
+			uint32_t size;
+		};
+
+		struct Block
+		{
+			VkDeviceMemory mem;
+			int32_t  memoryTypeIndex;
+			uint32_t size;
+			uint32_t used;
+			stl::vector<Range> free; // Sorted by offset, neighbours merged.
+		};
+
+		bool alloc(uint32_t _size, uint32_t _align, int32_t _memoryTypeIndex, DeviceMemoryAllocationVK* _alloc);
+		void free(const DeviceMemoryAllocationVK& _alloc);
+		void destroy();
+
+		stl::vector<Block*> blocks; // NULL entries are free slots.
 	};
 
 	struct StagingBufferVK
@@ -435,9 +468,9 @@ VK_DESTROY_FUNC(DescriptorSet);
 		{
 		}
 
-		void create(uint32_t _size, uint32_t _count, VkBufferUsageFlags _usage, uint32_t align);
+		void create(uint32_t _size, uint32_t _count, VkBufferUsageFlags _usage, uint32_t align, VkMemoryPropertyFlags _flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 		void createUniform(uint32_t _size, uint32_t _count);
-		void createStaging(uint32_t _size);
+		void createStaging(uint32_t _size, VkMemoryPropertyFlags _flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 		void destroy();
 		uint32_t alloc(uint32_t _size, uint32_t _minAlign);
 		uint32_t write(const void* _data, uint32_t _size, uint32_t _minAlign = 1);
