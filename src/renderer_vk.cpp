@@ -1349,6 +1349,143 @@ VK_IMPORT_DEVICE
 
 	struct TextureVK;
 
+	// OpenSLRR (#719): parallel view recording.
+	//
+	// The render thread groups the sorted draws into runs, a run being the views
+	// that share one render pass instance in the serial loop. A run whose views
+	// all draw into an offscreen frame buffer, with no compute, blit or occlusion
+	// query, is split into chunks of draws. Worker threads record each chunk into
+	// a secondary command buffer, with their own descriptor pools, uniform
+	// scratch buffer and a snapshot of the uniform storage taken at the chunk's
+	// first draw. The render thread records everything else as before and, when
+	// it reaches a run, begins its render pass with secondary contents and
+	// executes the chunks in order. See RendererContextVK::recordPlan.
+	struct RecordRunVK
+	{
+		uint32_t          itemBegin;
+		uint32_t          itemEnd;
+		uint32_t          chunkBegin;
+		uint32_t          chunkEnd;
+		uint64_t          stateMask;
+		uint64_t          stencilMask;
+		VkRenderPass      renderPass;
+		VkImageLayout     readOnlyDepthLayout;
+		FrameBufferHandle fbh;
+		uint16_t          firstView;
+		uint16_t          lastView;
+		bool              partialColorClear;
+		bool              parallel;
+	};
+
+	struct RecordTextureLayoutVK
+	{
+		uint16_t      texture;
+		VkImageLayout layout;
+	};
+
+	struct RecordChunkVK
+	{
+		uint32_t        itemBegin;
+		uint32_t        itemEnd;
+		uint32_t        run;
+		uint32_t        worker;
+		size_t          snapshot;
+		uint16_t        ucsItem;
+		UniformCacheKey ucsKey;
+		VkCommandBuffer commandBuffer;
+		uint32_t        numDescriptorSets;
+		uint32_t        statsNumPrimsSubmitted[BX_COUNTOF(s_primInfo)];
+		uint32_t        statsNumPrimsRendered[BX_COUNTOF(s_primInfo)];
+		uint32_t        statsNumInstances[BX_COUNTOF(s_primInfo)];
+		uint32_t        statsNumIndices;
+
+		// Textures the chunk samples, with the layout its descriptors use. The
+		// render thread transitions them before beginning the run's render pass.
+		stl::vector<RecordTextureLayoutVK> layouts;
+	};
+
+	struct RecordWorkerVK
+	{
+		RecordWorkerVK()
+		{
+			for (uint32_t ii = 0; ii < BGFX_CONFIG_MAX_FRAME_LATENCY; ++ii)
+			{
+				m_commandPool[ii] = VK_NULL_HANDLE;
+				m_numCommandBuffersUsed[ii] = 0;
+				m_numDescriptorPools[ii]    = 0;
+
+				for (uint32_t jj = 0; jj < kMaxDescriptorPools; ++jj)
+				{
+					m_descriptorPool[ii][jj] = VK_NULL_HANDLE;
+				}
+			}
+
+			bx::memSet(m_layoutSeen, 0, sizeof(m_layoutSeen) );
+		}
+
+		void setShaderUniform(uint8_t _flags, uint32_t _regIndex, const void* _val, uint32_t _numRegs)
+		{
+			if (_flags & kUniformFragmentBit)
+			{
+				bx::memCopy(&m_fsScratch[_regIndex], _val, _numRegs*16);
+			}
+			else
+			{
+				bx::memCopy(&m_vsScratch[_regIndex], _val, _numRegs*16);
+			}
+		}
+
+		void setShaderUniform4f(uint8_t _flags, uint32_t _regIndex, const void* _val, uint32_t _numRegs)
+		{
+			setShaderUniform(_flags, _regIndex, _val, _numRegs);
+		}
+
+		void setShaderUniform4x4f(uint8_t _flags, uint32_t _regIndex, const void* _val, uint32_t _numRegs)
+		{
+			setShaderUniform(_flags, _regIndex, _val, _numRegs);
+		}
+
+		static constexpr uint32_t kMaxDescriptorPools = 64;
+
+		bx::Thread    m_thread;
+		bx::Semaphore m_start;
+		bx::Semaphore m_done;
+		uint32_t      m_index = 0;
+		bool          m_exit  = false;
+
+		ChunkedScratchBufferVK m_scratch;
+
+		VkCommandPool m_commandPool[BGFX_CONFIG_MAX_FRAME_LATENCY];
+		stl::vector<VkCommandBuffer> m_commandBuffers[BGFX_CONFIG_MAX_FRAME_LATENCY];
+		uint32_t m_numCommandBuffersUsed[BGFX_CONFIG_MAX_FRAME_LATENCY];
+
+		VkDescriptorPool m_descriptorPool[BGFX_CONFIG_MAX_FRAME_LATENCY][kMaxDescriptorPools];
+		uint16_t m_numDescriptorPools[BGFX_CONFIG_MAX_FRAME_LATENCY];
+		uint16_t m_descriptorPoolIdx = 0;
+
+		typedef stl::unordered_map<uint32_t, VkDescriptorSet> DescriptorSetMap;
+		DescriptorSetMap m_descriptorSetMap;
+
+		uint32_t  m_layoutSeen[(BGFX_CONFIG_MAX_TEXTURES+31)/32];
+		ViewState m_viewState;
+
+		uint8_t m_fsScratch[64<<10];
+		uint8_t m_vsScratch[64<<10];
+	};
+
+	int32_t recordWorkerThread(bx::Thread* _thread, void* _userData);
+
+	// UniformBuffer keeps its bytes private and reads them through a shared
+	// position; workers read them in place instead.
+	static constexpr size_t kUniformBufferDataOffset = sizeof(UniformBuffer) - (256<<20);
+	static_assert(kUniformBufferDataOffset == 3*sizeof(uint32_t), "UniformBuffer layout changed.");
+
+	inline const char* uniformBufferData(const UniformBuffer* _uniformBuffer)
+	{
+		return reinterpret_cast<const char*>(_uniformBuffer) + kUniformBufferDataOffset;
+	}
+
+
 	struct RendererContextVK : public RendererContextI
 	{
 		RendererContextVK()
@@ -2809,6 +2946,7 @@ VK_IMPORT_DEVICE
 			m_samplerBorderColorCache.invalidate();
 			m_imageViewCache.invalidate();
 
+			recordShutdown();
 			m_uniformScratchBuffer.destroy();
 			destroyStagingOverflow();
 
@@ -2991,12 +3129,14 @@ VK_IMPORT_DEVICE
 		void createShader(ShaderHandle _handle, const Memory* _mem) override
 		{
 			m_shaders.alloc(_handle.idx).create(_mem);
+			m_recUniformLayoutDirty = true;
 		}
 
 		void destroyShader(ShaderHandle _handle) override
 		{
 			m_shaders[_handle.idx].destroy();
 			m_shaders.release(_handle.idx);
+			m_recUniformLayoutDirty = true;
 		}
 
 		void createProgram(ProgramHandle _handle, ShaderHandle _vsh, ShaderHandle _fsh) override
@@ -4146,6 +4286,10 @@ VK_IMPORT_DEVICE
 
 		VkResult getRenderPass(uint8_t _num, const VkFormat* _formats, const VkImageAspectFlags* _aspects, const bool* _resolve, VkSampleCountFlagBits _samples, uint16_t _clearFlags, uint8_t _depthFlags, ::VkRenderPass* _outRenderPass, uint32_t* _outHashKey)
 		{
+			// OpenSLRR (#719): recording workers reach this through
+			// getResolveDepthPipeline while the render thread looks up passes.
+			bx::MutexScope recLock(m_recCacheMutex);
+
 			VkResult result = VK_SUCCESS;
 
 			if (VK_SAMPLE_COUNT_1_BIT == _samples)
@@ -4380,6 +4524,8 @@ VK_IMPORT_DEVICE
 
 		VkSampler getSampler(uint32_t _flags, VkFormat _format, const float _palette[][4], uint8_t _lodMin = 0, uint8_t _lodMax = UINT8_MAX)
 		{
+			bx::MutexScope recLock(m_recCacheMutex);
+
 			uint32_t index = ( (_flags & BGFX_SAMPLER_BORDER_COLOR_MASK) >> BGFX_SAMPLER_BORDER_COLOR_SHIFT);
 			index = bx::min<uint32_t>(BGFX_CONFIG_MAX_COLOR_PALETTE - 1, index);
 
@@ -4491,6 +4637,8 @@ VK_IMPORT_DEVICE
 
 		VkImageView getCachedImageView(TextureHandle _handle, uint32_t _mip, uint32_t _numMips, VkImageViewType _type, bool _stencil = false, uint32_t _firstLayer = 0, uint32_t _numLayers = UINT32_MAX, uint32_t _samplerFlags = 0, bool _msaa = false)
 		{
+			bx::MutexScope recLock(m_recCacheMutex);
+
 			const TextureVK& texture = m_textures[_handle.idx];
 
 			_stencil = _stencil && !!(texture.m_aspectFlags & VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -4540,6 +4688,8 @@ VK_IMPORT_DEVICE
 
 		VkPipeline getResolveDepthPipeline(VkFormat _format, VkImageAspectFlags _aspect, ::VkRenderPass* _renderPass)
 		{
+			bx::MutexScope recLock(m_recCacheMutex);
+
 			const ProgramVK& program = m_program[g_depthResolve->m_program[DepthResolve::Texture2DArray].idx];
 
 			const bool resolve = false;
@@ -4842,6 +4992,8 @@ VK_IMPORT_DEVICE
 
 		VkPipeline getPipeline(ProgramHandle _program)
 		{
+			bx::MutexScope recLock(m_recCacheMutex);
+
 			ProgramVK& program = m_program[_program.idx];
 
 			bx::HashMurmur2A murmur;
@@ -4889,6 +5041,13 @@ VK_IMPORT_DEVICE
 
 		VkPipeline getPipeline(uint64_t _state, uint32_t _rgba, uint64_t _stencil, uint8_t _numStreams, const VertexLayout** _layouts, ProgramHandle _program, uint8_t _numInstanceData, bool _depthClamp = false, int32_t _depthBias = 0, float _slopeScale = 0.0f, float _biasClamp = 0.0f, uint32_t _sampleMask = UINT32_MAX)
 		{
+			return getPipelineFb(m_fbh, _state, _rgba, _stencil, _numStreams, _layouts, _program, _numInstanceData, _depthClamp, _depthBias, _slopeScale, _biasClamp, _sampleMask);
+		}
+
+		VkPipeline getPipelineFb(FrameBufferHandle _fbh, uint64_t _state, uint32_t _rgba, uint64_t _stencil, uint8_t _numStreams, const VertexLayout** _layouts, ProgramHandle _program, uint8_t _numInstanceData, bool _depthClamp, int32_t _depthBias, float _slopeScale, float _biasClamp, uint32_t _sampleMask)
+		{
+			bx::MutexScope recLock(m_recCacheMutex);
+
 			ProgramVK& program = m_program[_program.idx];
 
 			_state &= 0
@@ -4908,7 +5067,7 @@ VK_IMPORT_DEVICE
 
 			_stencil &= kStencilNoRefAndRwMask;
 
-			const FrameBufferVK& frameBuffer = getFrameBuffer(m_fbh);
+			const FrameBufferVK& frameBuffer = getFrameBuffer(_fbh);
 
 			PipelineMru key;
 			key.state           = _state;
@@ -5203,6 +5362,8 @@ VK_IMPORT_DEVICE
 
 			m_descriptorPoolIdx = 0;
 			m_descriptorSetMap.clear();
+
+			recordResetPools(_frame);
 		}
 
 		VkDescriptorPool createDescriptorPool()
@@ -5267,9 +5428,12 @@ VK_IMPORT_DEVICE
 			return descriptorSet;
 		}
 
-		VkDescriptorSet getDescriptorSet(const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4])
+		VkDescriptorSet getDescriptorSet(const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4], RecordWorkerVK* _worker = NULL, const RecordRunVK* _run = NULL, RecordChunkVK* _chunk = NULL)
 		{
-			VkDescriptorSet descriptorSet = allocDescriptorSet(_program.m_descriptorSetLayout);
+			VkDescriptorSet descriptorSet = NULL == _worker
+				? allocDescriptorSet(_program.m_descriptorSetLayout)
+				: recordAllocDescriptorSet(*_worker, _program.m_descriptorSetLayout)
+				;
 
 			VkDescriptorImageInfo  imageInfo[BGFX_CONFIG_MAX_TEXTURE_SAMPLERS];
 			VkDescriptorBufferInfo bufferInfo[BGFX_CONFIG_MAX_TEXTURE_SAMPLERS];
@@ -5328,12 +5492,7 @@ VK_IMPORT_DEVICE
 								type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 							}
 
-							const VkImageLayout layout = isReadOnlyDepthStencilLayout(texture.m_currentImageLayout)
-								? texture.m_currentImageLayout
-								: texture.m_sampledLayout
-								;
-
-							texture.setState(m_commandBuffer, layout);
+							const VkImageLayout layout = descriptorImageLayout(texture, bind.m_idx, _worker, _run, _chunk);
 
 							imageInfo[imageCount].imageLayout = layout;
 							imageInfo[imageCount].sampler     = VK_NULL_HANDLE;
@@ -5409,12 +5568,7 @@ VK_IMPORT_DEVICE
 								&& 0 != (texture.m_flags & BGFX_TEXTURE_MSAA_SAMPLE)
 								;
 
-							const VkImageLayout layout = isReadOnlyDepthStencilLayout(texture.m_currentImageLayout)
-								? texture.m_currentImageLayout
-								: texture.m_sampledLayout
-								;
-
-							texture.setState(m_commandBuffer, layout);
+							const VkImageLayout layout = descriptorImageLayout(texture, bind.m_idx, _worker, _run, _chunk);
 
 							imageInfo[imageCount].imageLayout = layout;
 							imageInfo[imageCount].sampler     = sampler;
@@ -5506,8 +5660,11 @@ VK_IMPORT_DEVICE
 
 			vkUpdateDescriptorSets(m_device, wdsCount, wds, 0, NULL);
 
-			VkDescriptorSet temp = descriptorSet;
-			release(temp);
+			if (NULL == _worker)
+			{
+				VkDescriptorSet temp = descriptorSet;
+				release(temp);
+			}
 
 			return descriptorSet;
 		}
@@ -5662,6 +5819,11 @@ VK_IMPORT_DEVICE
 
 		void clearQuad(const Rect& _rect, const Clear& _clear, const float _palette[][4])
 		{
+			clearQuad(m_commandBuffer, m_fbh, _rect, _clear, _palette);
+		}
+
+		void clearQuad(VkCommandBuffer _commandBuffer, FrameBufferHandle _fbh, const Rect& _rect, const Clear& _clear, const float _palette[][4])
+		{
 			const Rect clearRect = _rect;
 
 			VkClearRect rect[1];
@@ -5676,7 +5838,7 @@ VK_IMPORT_DEVICE
 			bgfx::TextureFormat::Enum mrtFormat[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
 			VkImageAspectFlags depthAspectMask;
 
-			const FrameBufferVK& fb = getFrameBuffer(m_fbh);
+			const FrameBufferVK& fb = getFrameBuffer(_fbh);
 
 			if (NULL == fb.m_nwh)
 			{
@@ -5772,9 +5934,1630 @@ VK_IMPORT_DEVICE
 
 			if (mrt > 0)
 			{
-				vkCmdClearAttachments(m_commandBuffer, mrt, attachments, BX_COUNTOF(rect), rect);
+				vkCmdClearAttachments(_commandBuffer, mrt, attachments, BX_COUNTOF(rect), rect);
 			}
 		}
+
+		// OpenSLRR (#719): parallel view recording. See RecordRunVK.
+
+		static uint32_t recordDefaultWorkers()
+		{
+			uint32_t numCpus = 0;
+
+#if BX_PLATFORM_WINDOWS
+			DWORD_PTR processMask = 0;
+			DWORD_PTR systemMask  = 0;
+
+			if (GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask) )
+			{
+				for (DWORD_PTR mask = processMask; 0 != mask; mask &= mask - 1)
+				{
+					++numCpus;
+				}
+			}
+#endif // BX_PLATFORM_WINDOWS
+
+			if (0 == numCpus)
+			{
+				numCpus = 4;
+			}
+
+			// Leave one CPU to the render thread and one to the API thread.
+			return numCpus <= 2 ? 0 : bx::min<uint32_t>(4, numCpus - 2);
+		}
+
+		void recordInit()
+		{
+			uint32_t numWorkers = recordDefaultWorkers();
+
+			char env[32];
+			uint32_t envSize = sizeof(env);
+
+			if (bx::getEnv(env, &envSize, "BGFX_VK_RECORD_THREADS") )
+			{
+				int32_t value = 0;
+
+				if (bx::fromString(&value, bx::StringView(env, int32_t(envSize) ) ) )
+				{
+					numWorkers = uint32_t(bx::max<int32_t>(0, value) );
+				}
+			}
+
+			numWorkers = bx::min<uint32_t>(numWorkers, kRecordMaxWorkers);
+
+			VkCommandPoolCreateInfo cpci;
+			cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+			cpci.pNext = NULL;
+			cpci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+			cpci.queueFamilyIndex = m_cmd.m_queueFamily;
+
+			for (uint32_t ii = 0; ii < numWorkers; ++ii)
+			{
+				RecordWorkerVK* worker = BX_NEW(g_allocator, RecordWorkerVK);
+				worker->m_index = ii;
+				worker->m_scratch.createUniform(1<<20, m_maxFrameLatency*2);
+
+				for (uint32_t jj = 0; jj < m_maxFrameLatency; ++jj)
+				{
+					VK_CHECK(vkCreateCommandPool(m_device, &cpci, m_allocatorCb, &worker->m_commandPool[jj]) );
+				}
+
+				char name[32];
+				bx::snprintf(name, sizeof(name), "bgfx - vk record %u", ii);
+				worker->m_thread.init(recordWorkerThread, worker, 0, name);
+
+				// Created inside a frame: begin it like recordBeginFrame did for
+				// the others.
+				worker->m_scratch.begin();
+
+				m_recWorker[ii] = worker;
+			}
+
+			m_recNumWorkers = numWorkers;
+		}
+
+		void recordShutdown()
+		{
+			for (uint32_t ii = 0; ii < kRecordMaxWorkers; ++ii)
+			{
+				RecordWorkerVK* worker = m_recWorker[ii];
+
+				if (NULL == worker)
+				{
+					continue;
+				}
+
+				worker->m_exit = true;
+				worker->m_start.post();
+				worker->m_thread.shutdown();
+
+				for (uint32_t jj = 0; jj < BGFX_CONFIG_MAX_FRAME_LATENCY; ++jj)
+				{
+					for (uint32_t kk = 0; kk < worker->m_numDescriptorPools[jj]; ++kk)
+					{
+						vkDestroy(worker->m_descriptorPool[jj][kk]);
+					}
+
+					if (VK_NULL_HANDLE != worker->m_commandPool[jj])
+					{
+						vkDestroy(worker->m_commandPool[jj]);
+					}
+				}
+
+				worker->m_scratch.destroy();
+				bx::deleteObject(g_allocator, worker);
+				m_recWorker[ii] = NULL;
+			}
+
+			m_recNumWorkers = UINT32_MAX;
+		}
+
+		void recordResetPools(uint32_t _frame)
+		{
+			for (uint32_t ii = 0; ii < kRecordMaxWorkers; ++ii)
+			{
+				RecordWorkerVK* worker = m_recWorker[ii];
+
+				if (NULL == worker)
+				{
+					continue;
+				}
+
+				for (uint32_t jj = 0; jj < worker->m_numDescriptorPools[_frame]; ++jj)
+				{
+					vkResetDescriptorPool(m_device, worker->m_descriptorPool[_frame][jj], 0);
+				}
+
+				worker->m_descriptorPoolIdx = 0;
+				worker->m_descriptorSetMap.clear();
+
+				if (VK_NULL_HANDLE != worker->m_commandPool[_frame])
+				{
+					VK_CHECK(vkResetCommandPool(m_device, worker->m_commandPool[_frame], 0) );
+				}
+
+				worker->m_numCommandBuffersUsed[_frame] = 0;
+			}
+		}
+
+		VkDescriptorSet recordAllocDescriptorSet(RecordWorkerVK& _worker, const VkDescriptorSetLayout& _layout)
+		{
+			const uint32_t frame = m_recSlot;
+
+			if (0 == _worker.m_numDescriptorPools[frame])
+			{
+				_worker.m_descriptorPool[frame][0] = createDescriptorPool();
+				_worker.m_numDescriptorPools[frame] = 1;
+			}
+
+			VkDescriptorSetAllocateInfo dsai;
+			dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			dsai.pNext              = NULL;
+			dsai.descriptorPool     = _worker.m_descriptorPool[frame][_worker.m_descriptorPoolIdx];
+			dsai.descriptorSetCount = 1;
+			dsai.pSetLayouts        = &_layout;
+
+			VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+			VkResult result = vkAllocateDescriptorSets(m_device, &dsai, &descriptorSet);
+
+			if (VK_SUCCESS != result
+			&&  uint32_t(_worker.m_descriptorPoolIdx + 1) < RecordWorkerVK::kMaxDescriptorPools)
+			{
+				++_worker.m_descriptorPoolIdx;
+
+				if (_worker.m_descriptorPoolIdx >= _worker.m_numDescriptorPools[frame])
+				{
+					_worker.m_descriptorPool[frame][_worker.m_descriptorPoolIdx] = createDescriptorPool();
+					_worker.m_numDescriptorPools[frame] = uint16_t(_worker.m_descriptorPoolIdx + 1);
+				}
+
+				dsai.descriptorPool = _worker.m_descriptorPool[frame][_worker.m_descriptorPoolIdx];
+				result = vkAllocateDescriptorSets(m_device, &dsai, &descriptorSet);
+			}
+
+			BX_ASSERT(VK_SUCCESS == result
+				, "vkAllocateDescriptorSets: VK error %d: %s"
+				, result
+				, getName(result)
+				);
+
+			return descriptorSet;
+		}
+
+		// Layout of a texture bound in a descriptor set. The render thread reads
+		// and changes the texture's current layout; a worker instead records the
+		// layout its descriptor uses and the render thread sets it before the
+		// run's render pass: the frame buffer's read-only depth layout for its
+		// own depth texture, the sampled layout for every other texture.
+		VkImageLayout descriptorImageLayout(TextureVK& _texture, uint16_t _idx, RecordWorkerVK* _worker, const RecordRunVK* _run, RecordChunkVK* _chunk)
+		{
+			if (NULL == _worker)
+			{
+				const VkImageLayout layout = isReadOnlyDepthStencilLayout(_texture.m_currentImageLayout)
+					? _texture.m_currentImageLayout
+					: _texture.m_sampledLayout
+					;
+
+				_texture.setState(m_commandBuffer, layout);
+
+				return layout;
+			}
+
+			const FrameBufferVK& fb = m_frameBuffers[_run->fbh.idx];
+
+			const VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED != _run->readOnlyDepthLayout && fb.m_depth.idx == _idx
+				? _run->readOnlyDepthLayout
+				: _texture.m_sampledLayout
+				;
+
+			uint32_t& seen = _worker->m_layoutSeen[_idx/32];
+			const uint32_t bit = 1u << (_idx%32);
+
+			if (0 == (seen & bit) )
+			{
+				seen |= bit;
+				_chunk->layouts.push_back({ _idx, layout });
+			}
+
+			return layout;
+		}
+
+		// Uniform storage copies. Each live uniform that a live shader reads gets
+		// a 16-byte aligned slot as large as the largest read (constant buffers
+		// of live shaders hold the handles they read).
+		void recordUniformLayout()
+		{
+			bx::memSet(m_recUniformSize, 0, sizeof(m_recUniformSize) );
+
+			m_shaders.each([this](ShaderVK& _shader)
+			{
+				if (NULL == _shader.m_constantBuffer)
+				{
+					return;
+				}
+
+				const char* buffer = uniformBufferData(_shader.m_constantBuffer);
+				uint32_t pos = 0;
+
+				for (;;)
+				{
+					const uint32_t opcode = bx::loadUnaligned<uint32_t>(&buffer[pos]);
+					pos += sizeof(uint32_t);
+
+					if (UniformType::End == opcode)
+					{
+						break;
+					}
+
+					uint8_t type;
+					uint16_t loc;
+					uint16_t num;
+					uint16_t copy;
+					UniformBuffer::decodeOpcode(opcode, type, loc, num, copy);
+
+					const uint8_t baseType = type & ~kUniformFragmentBit;
+
+					if (copy)
+					{
+						pos += g_uniformTypeSize[baseType]*num;
+						continue;
+					}
+
+					UniformHandle handle;
+					bx::memCopy(&handle, &buffer[pos], sizeof(UniformHandle) );
+					pos += sizeof(UniformHandle);
+
+					uint32_t size = 0;
+
+					switch (baseType)
+					{
+					case UniformType::Mat3: size = (num/3)*9*sizeof(float); break;
+					case UniformType::Vec4:
+					case UniformType::Mat4: size = num*16;                  break;
+					default:                                                break;
+					}
+
+					if (handle.idx < BGFX_CONFIG_MAX_UNIFORMS)
+					{
+						m_recUniformSize[handle.idx] = bx::max(m_recUniformSize[handle.idx], size);
+					}
+				}
+			});
+
+			uint32_t offset = 0;
+
+			for (uint32_t ii = 0; ii < BGFX_CONFIG_MAX_UNIFORMS; ++ii)
+			{
+				if (0 != m_recUniformSize[ii])
+				{
+					m_recUniformSize[ii]   = bx::alignUp(m_recUniformSize[ii], 16);
+					m_recUniformOffset[ii] = offset;
+					offset += m_recUniformSize[ii];
+				}
+				else
+				{
+					m_recUniformOffset[ii] = UINT32_MAX;
+				}
+			}
+
+			m_recUniformBytes = bx::max<uint32_t>(16, offset);
+			m_recUniformLayoutDirty = false;
+		}
+
+		void recordWriteUniform(uint8_t* _storage, uint16_t _handle, const void* _data, uint32_t _size) const
+		{
+			const uint32_t slot = m_recUniformSize[_handle];
+
+			if (0 != slot)
+			{
+				bx::memCopy(&_storage[m_recUniformOffset[_handle] ], _data, bx::min(slot, _size) );
+			}
+		}
+
+		// rendererUpdateUniforms on a storage copy, reading the buffer without
+		// moving its shared read position.
+		void recordApplyUniforms(uint8_t* _storage, const UniformBuffer* _uniformBuffer, uint32_t _begin, uint32_t _end) const
+		{
+			const char* buffer = uniformBufferData(_uniformBuffer);
+			uint32_t pos = _begin;
+
+			while (pos < _end)
+			{
+				const uint32_t opcode = bx::loadUnaligned<uint32_t>(&buffer[pos]);
+				pos += sizeof(uint32_t);
+
+				if (UniformType::End == opcode)
+				{
+					break;
+				}
+
+				uint8_t type;
+				uint16_t loc;
+				uint16_t num;
+				uint16_t copy;
+				UniformBuffer::decodeOpcode(opcode, type, loc, num, copy);
+
+				if (type & kUniformRefBit)
+				{
+					type &= ~kUniformRefBit;
+					const void* ptr = bx::loadUnaligned<const void*>(&buffer[pos]);
+					pos += sizeof(ptr);
+
+					if (UniformType::Count > type)
+					{
+						recordWriteUniform(_storage, loc, ptr, g_uniformTypeSize[type]*num);
+					}
+
+					continue;
+				}
+
+				const uint32_t size = g_uniformTypeSize[type]*num;
+				const char* data = &buffer[pos];
+				pos += size;
+
+				if (UniformType::Count > type)
+				{
+					recordWriteUniform(_storage, loc, copy ? data : *(const char**)(data), size);
+				}
+			}
+		}
+
+		void recordFlushUniformCache(uint8_t* _storage, UniformCacheState& _ucs, uint16_t _view) const
+		{
+			while (_ucs.hasItem(_view) )
+			{
+				const UniformCacheItem& uci = _ucs.advance();
+
+				recordWriteUniform(_storage, uci.m_handle, &_ucs.m_frame->m_uniformCacheFrame.m_data[uci.m_offset], uci.m_size);
+			}
+		}
+
+		// commit() for a worker: reads the storage copy, writes the worker's
+		// shader constant scratch.
+		void recordCommit(RecordWorkerVK& _worker, const uint8_t* _storage, const UniformBuffer& _uniformBuffer) const
+		{
+			const char* buffer = uniformBufferData(&_uniformBuffer);
+			uint32_t pos = 0;
+
+			for (;;)
+			{
+				const uint32_t opcode = bx::loadUnaligned<uint32_t>(&buffer[pos]);
+				pos += sizeof(uint32_t);
+
+				if (UniformType::End == opcode)
+				{
+					break;
+				}
+
+				uint8_t type;
+				uint16_t loc;
+				uint16_t num;
+				uint16_t copy;
+				UniformBuffer::decodeOpcode(opcode, type, loc, num, copy);
+
+				const char* data;
+				if (copy)
+				{
+					data = &buffer[pos];
+					pos += g_uniformTypeSize[type & ~kUniformFragmentBit]*num;
+				}
+				else
+				{
+					UniformHandle handle;
+					bx::memCopy(&handle, &buffer[pos], sizeof(UniformHandle) );
+					pos += sizeof(UniformHandle);
+
+					if (0 == m_recUniformSize[handle.idx])
+					{
+						continue;
+					}
+
+					data = (const char*)&_storage[m_recUniformOffset[handle.idx] ];
+				}
+
+				switch (type)
+				{
+				case UniformType::Mat3:
+				case UniformType::Mat3|kUniformFragmentBit:
+					{
+						const float* value = (const float*)data;
+						for (uint32_t ii = 0, count = num/3; ii < count; ++ii,  loc += 3*16, value += 9)
+						{
+							Matrix4 mtx;
+							mtx.un.val[ 0] = value[0];
+							mtx.un.val[ 1] = value[1];
+							mtx.un.val[ 2] = value[2];
+							mtx.un.val[ 3] = 0.0f;
+							mtx.un.val[ 4] = value[3];
+							mtx.un.val[ 5] = value[4];
+							mtx.un.val[ 6] = value[5];
+							mtx.un.val[ 7] = 0.0f;
+							mtx.un.val[ 8] = value[6];
+							mtx.un.val[ 9] = value[7];
+							mtx.un.val[10] = value[8];
+							mtx.un.val[11] = 0.0f;
+							_worker.setShaderUniform(uint8_t(type), loc, &mtx.un.val[0], 3);
+						}
+					}
+					break;
+
+				case UniformType::Vec4:
+				case UniformType::Vec4 | kUniformFragmentBit:
+				case UniformType::Mat4:
+				case UniformType::Mat4 | kUniformFragmentBit:
+					_worker.setShaderUniform(uint8_t(type), loc, data, num);
+					break;
+
+				default:
+					break;
+				}
+			}
+		}
+
+		void recordBeginFrame()
+		{
+			bx::memSet(m_recRunAtView, 0xff, sizeof(m_recRunAtView) );
+			m_recNumChunks = 0;
+
+			for (uint32_t ii = 0; ii < kRecordMaxWorkers; ++ii)
+			{
+				if (NULL != m_recWorker[ii])
+				{
+					m_recWorker[ii]->m_scratch.begin();
+				}
+			}
+		}
+
+		uint32_t recordOpenRun(Frame* _render, uint32_t _item, uint16_t _view, FrameBufferHandle _fbh, bool _eligible)
+		{
+			RecordRunVK run;
+			run.itemBegin           = _item;
+			run.itemEnd             = _item;
+			run.chunkBegin          = 0;
+			run.chunkEnd            = 0;
+			run.stateMask           = UINT64_MAX;
+			run.stencilMask         = UINT64_MAX;
+			run.renderPass          = VK_NULL_HANDLE;
+			run.readOnlyDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			run.fbh                 = _fbh;
+			run.firstView           = _view;
+			run.lastView            = _view;
+			run.partialColorClear   = false;
+			run.parallel            = _eligible;
+
+			if (_eligible)
+			{
+				const FrameBufferVK& fb = m_frameBuffers[_fbh.idx];
+				const Clear& clr = _render->view(_view).m_clear;
+
+				run.partialColorClear = true
+					&& 0 != (clr.m_flags & BGFX_CLEAR_COLOR)
+					&& 0 != clr.getColorSkipMask(fb.m_num)
+					;
+
+				run.renderPass = fb.getRenderPass(run.partialColorClear
+					? clr.m_flags & ~BGFX_CLEAR_COLOR
+					: clr.m_flags
+					);
+
+				run.stateMask   = getAttachmentStateMask(fb.m_attachment, fb.m_numTh);
+				run.stencilMask = getAttachmentStencilMask(fb.m_attachment, fb.m_numTh);
+
+				if (isValid(fb.m_depth) )
+				{
+					const VkImageLayout layout = getDepthAttachmentLayout(
+						  m_textures[fb.m_depth.idx].m_aspectFlags
+						, fb.m_attachment[fb.m_num].flags
+						);
+
+					if (isReadOnlyDepthStencilLayout(layout) )
+					{
+						run.readOnlyDepthLayout = layout;
+					}
+				}
+			}
+
+			m_recRuns.push_back(run);
+
+			return uint32_t(m_recRuns.size() - 1);
+		}
+
+		// Splits the frame into runs, mirroring where the serial loop begins and
+		// ends render passes, cuts the parallel runs into chunks, snapshots the
+		// uniform storage at each chunk's first draw and starts the workers.
+		// Returns false when the frame is recorded serially.
+		bool recordPlan(Frame* _render, bool _profilerEnabled)
+		{
+			if (UINT32_MAX == m_recNumWorkers)
+			{
+				recordInit();
+			}
+
+			const uint32_t numWorkers = m_recNumWorkers;
+			const uint32_t numItems   = _render->m_numRenderItems;
+
+			if (0 == numWorkers
+			||  numItems < kRecordMinFrameItems)
+			{
+				return false;
+			}
+
+			BGFX_PROFILER_SCOPE("RendererContextVK::recordPlan", kColorFrame);
+
+			m_recRuns.clear();
+
+			BlitState bs(_render);
+			SortKey key;
+			uint16_t view = UINT16_MAX;
+			FrameBufferHandle fbh = { BGFX_CONFIG_MAX_FRAME_BUFFERS };
+			Rect passRect;
+			passRect.clear();
+			bool passOpen   = false;
+			bool wasCompute = false;
+			uint32_t run = UINT32_MAX;
+			uint32_t numParallelItems = 0;
+
+			auto closeRun = [&](uint32_t _item)
+			{
+				if (UINT32_MAX != run)
+				{
+					RecordRunVK& rr = m_recRuns[run];
+					rr.itemEnd  = _item;
+					rr.parallel = rr.parallel && _item - rr.itemBegin >= kRecordMinRunItems;
+
+					if (rr.parallel)
+					{
+						numParallelItems += _item - rr.itemBegin;
+					}
+
+					run = UINT32_MAX;
+				}
+			};
+
+			for (uint32_t item = 0; item < numItems; ++item)
+			{
+				const bool isCompute   = key.decode(_render->m_sortKeys[item], _render->m_viewRemap);
+				const bool viewChanged = key.m_view != view;
+
+				if (viewChanged)
+				{
+					view = key.m_view;
+
+					if (_render->view(view).m_fbh.idx != fbh.idx)
+					{
+						closeRun(item);
+						passOpen = false;
+						fbh = _render->view(view).m_fbh;
+					}
+				}
+
+				if (isCompute)
+				{
+					if (!wasCompute)
+					{
+						wasCompute = true;
+
+						if (UINT32_MAX != run
+						&&  m_recRuns[run].lastView == view)
+						{
+							m_recRuns[run].parallel = false;
+						}
+
+						closeRun(item);
+						passOpen = false;
+					}
+
+					if (viewChanged)
+					{
+						while (bs.hasItem(view) )
+						{
+							bs.advance();
+						}
+					}
+
+					continue;
+				}
+
+				if (viewChanged
+				||  wasCompute)
+				{
+					const bool midView = !viewChanged;
+					wasCompute = false;
+
+					const View& renderView = _render->view(view);
+
+					bool blit = false;
+					while (bs.hasItem(view) )
+					{
+						bs.advance();
+						blit = true;
+					}
+
+					const bool continues = true
+						&& passOpen
+						&& !_profilerEnabled
+						&& !blit
+						&& renderView.m_rect.isEqual(passRect)
+						;
+
+					if (!continues)
+					{
+						closeRun(item);
+						passOpen = false;
+					}
+
+					const FrameBufferVK& fb = getFrameBuffer(fbh);
+
+					if (fb.isRenderable() )
+					{
+						passOpen = true;
+						passRect = renderView.m_rect;
+
+						const bool eligible = true
+							&& !midView
+							&& isValid(fbh)
+							&& NULL == fb.m_nwh
+							&& (0 < fb.m_num || isValid(fb.m_depth) )
+							;
+
+						if (UINT32_MAX == run)
+						{
+							run = recordOpenRun(_render, item, view, fbh, eligible);
+						}
+						else if (!eligible)
+						{
+							m_recRuns[run].parallel = false;
+						}
+
+						m_recRuns[run].lastView = view;
+					}
+				}
+
+				if (UINT32_MAX != run)
+				{
+					const RenderItem& renderItem = _render->m_renderItem[_render->m_sortValues[item] ];
+
+					if (0 != (renderItem.draw.m_stateFlags & BGFX_STATE_INTERNAL_OCCLUSION_QUERY) )
+					{
+						m_recRuns[run].parallel = false;
+					}
+				}
+			}
+
+			closeRun(numItems);
+
+			if (numParallelItems < kRecordMinFrameItems)
+			{
+				return false;
+			}
+
+			const uint32_t numTargetChunks = numWorkers*kRecordChunksPerWorker;
+			const uint32_t chunkItems = bx::max<uint32_t>(kRecordMinChunkItems, (numParallelItems + numTargetChunks - 1) / numTargetChunks);
+
+			uint32_t numChunks = 0;
+
+			for (uint32_t rr = 0, numRuns = uint32_t(m_recRuns.size() ); rr < numRuns; ++rr)
+			{
+				RecordRunVK& rrun = m_recRuns[rr];
+				rrun.chunkBegin = numChunks;
+
+				if (rrun.parallel)
+				{
+					const uint32_t num   = rrun.itemEnd - rrun.itemBegin;
+					const uint32_t count = (num + chunkItems - 1) / chunkItems;
+
+					if (m_recChunks.size() < numChunks + count)
+					{
+						m_recChunks.resize(numChunks + count);
+					}
+
+					for (uint32_t cc = 0; cc < count; ++cc)
+					{
+						RecordChunkVK& chunk = m_recChunks[numChunks];
+						chunk.itemBegin = rrun.itemBegin + uint32_t(uint64_t(num)* cc   /count);
+						chunk.itemEnd   = rrun.itemBegin + uint32_t(uint64_t(num)*(cc+1)/count);
+						chunk.run       = rr;
+						chunk.worker    = numChunks % numWorkers;
+						++numChunks;
+					}
+
+					m_recRunAtView[rrun.firstView] = uint16_t(rr);
+				}
+
+				rrun.chunkEnd = numChunks;
+			}
+
+			if (m_recUniformLayoutDirty)
+			{
+				recordUniformLayout();
+			}
+
+			// Uniform storage at each chunk's first draw: replay the uniform
+			// updates of the serial loop on a copy.
+			const size_t storageSize = m_recUniformBytes;
+			m_recSnapshots.resize( (numChunks + 1) * storageSize);
+
+			uint8_t* snapshots = m_recSnapshots.data();
+			uint8_t* storage   = &snapshots[numChunks * storageSize];
+
+			for (uint32_t ii = 0; ii < BGFX_CONFIG_MAX_UNIFORMS; ++ii)
+			{
+				if (0 != m_recUniformSize[ii])
+				{
+					if (NULL != m_uniforms[ii])
+					{
+						bx::memCopy(&storage[m_recUniformOffset[ii] ], m_uniforms[ii], m_recUniformSize[ii]);
+					}
+					else
+					{
+						bx::memSet(&storage[m_recUniformOffset[ii] ], 0, m_recUniformSize[ii]);
+					}
+				}
+			}
+
+			UniformCacheState ucs(_render);
+			view = UINT16_MAX;
+
+			for (uint32_t item = 0, chunk = 0; item < numItems && chunk < numChunks; ++item)
+			{
+				const bool isCompute = key.decode(_render->m_sortKeys[item], _render->m_viewRemap);
+
+				if (m_recChunks[chunk].itemBegin == item)
+				{
+					RecordChunkVK& rc = m_recChunks[chunk];
+					rc.snapshot = chunk * storageSize;
+					rc.ucsItem  = ucs.m_item;
+					rc.ucsKey   = ucs.m_key;
+					bx::memCopy(&snapshots[rc.snapshot], storage, storageSize);
+					++chunk;
+				}
+
+				if (key.m_view != view)
+				{
+					view = key.m_view;
+					recordFlushUniformCache(storage, ucs, view);
+				}
+
+				const RenderItem& renderItem = _render->m_renderItem[_render->m_sortValues[item] ];
+
+				if (isCompute)
+				{
+					const RenderCompute& compute = renderItem.compute;
+					recordApplyUniforms(storage, _render->m_uniformBuffer[compute.m_uniformIdx], compute.m_uniformBegin, compute.m_uniformEnd);
+				}
+				else
+				{
+					const RenderDraw& draw = renderItem.draw;
+					recordApplyUniforms(storage, _render->m_uniformBuffer[draw.m_uniformIdx], draw.m_uniformBegin, draw.m_uniformEnd);
+				}
+			}
+
+			m_recNumChunks = numChunks;
+			m_recFrame     = _render;
+			m_recSlot      = m_cmd.m_currentFrameInFlight;
+
+			for (uint32_t ii = 0; ii < numWorkers; ++ii)
+			{
+				m_recWaitNext[ii] = ii;
+
+				if (ii < numChunks)
+				{
+					m_recWorker[ii]->m_start.post();
+				}
+			}
+
+			return true;
+		}
+
+		void recordWorkerFrame(RecordWorkerVK& _worker)
+		{
+			for (uint32_t ii = _worker.m_index, num = m_recNumChunks; ii < num; ii += m_recNumWorkers)
+			{
+				recordChunk(_worker, m_recChunks[ii]);
+				_worker.m_done.post();
+			}
+		}
+
+		// The serial draw path of submit() for one chunk, recorded into a
+		// secondary command buffer with the worker's resources.
+		void recordChunk(RecordWorkerVK& _worker, RecordChunkVK& _chunk)
+		{
+			Frame* _render = m_recFrame;
+			const RecordRunVK& run = m_recRuns[_chunk.run];
+			const FrameBufferVK& fb = m_frameBuffers[run.fbh.idx];
+			const uint32_t slot = m_recSlot;
+
+			if (_worker.m_numCommandBuffersUsed[slot] == _worker.m_commandBuffers[slot].size() )
+			{
+				VkCommandBufferAllocateInfo cbai;
+				cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+				cbai.pNext              = NULL;
+				cbai.commandPool        = _worker.m_commandPool[slot];
+				cbai.level              = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+				cbai.commandBufferCount = 1;
+
+				VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+				VK_CHECK(vkAllocateCommandBuffers(m_device, &cbai, &commandBuffer) );
+				_worker.m_commandBuffers[slot].push_back(commandBuffer);
+			}
+
+			const VkCommandBuffer cmd = _worker.m_commandBuffers[slot][_worker.m_numCommandBuffersUsed[slot]++];
+			_chunk.commandBuffer = cmd;
+
+			VkCommandBufferInheritanceInfo cbii;
+			cbii.sType                = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+			cbii.pNext                = NULL;
+			cbii.renderPass           = run.renderPass;
+			cbii.subpass              = 0;
+			cbii.framebuffer          = fb.m_currentFramebuffer;
+			cbii.occlusionQueryEnable = VK_FALSE;
+			cbii.queryFlags           = 0;
+			cbii.pipelineStatistics   = 0;
+
+			VkCommandBufferBeginInfo cbbi;
+			cbbi.sType            = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+			cbbi.pNext            = NULL;
+			cbbi.flags            = 0
+				| VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+				| VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
+				;
+			cbbi.pInheritanceInfo = &cbii;
+
+			VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi) );
+
+			uint8_t* storage = &m_recSnapshots[_chunk.snapshot];
+
+			UniformCacheState ucs(_render);
+			ucs.m_item = _chunk.ucsItem;
+			ucs.m_key  = _chunk.ucsKey;
+
+			_chunk.layouts.clear();
+			_chunk.numDescriptorSets = 0;
+			_chunk.statsNumIndices   = 0;
+			bx::memSet(_chunk.statsNumPrimsSubmitted, 0, sizeof(_chunk.statsNumPrimsSubmitted) );
+			bx::memSet(_chunk.statsNumPrimsRendered,  0, sizeof(_chunk.statsNumPrimsRendered) );
+			bx::memSet(_chunk.statsNumInstances,      0, sizeof(_chunk.statsNumInstances) );
+			bx::memSet(_worker.m_layoutSeen, 0, sizeof(_worker.m_layoutSeen) );
+
+			ViewState& viewState = _worker.m_viewState;
+			viewState.reset(_render);
+
+			RenderDraw currentState;
+			currentState.clear();
+			currentState.m_stateFlags = BGFX_STATE_NONE;
+			currentState.m_stencil    = packStencil(BGFX_STENCIL_NONE, BGFX_STENCIL_NONE);
+
+			ProgramHandle currentProgram = BGFX_INVALID_HANDLE;
+			bool hasPredefined = false;
+			VkPipeline currentPipeline = VK_NULL_HANDLE;
+			VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
+			uint32_t currentBindHash = 0;
+			ChunkedScratchBufferOffset currentSbo = {};
+			uint32_t currentNumOffsets = 0;
+
+			struct PipelineState
+			{
+				const VertexLayout* layouts[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+				VkPipeline          pipeline;
+				uint64_t            state;
+				uint64_t            stencil;
+				uint32_t            rgba;
+				uint32_t            sampleMask;
+				uint16_t            program;
+				DepthControl        depthControl;
+				uint8_t             numStreams;
+				uint8_t             numInstanceData;
+				bool                valid;
+			};
+
+			PipelineState pipelineState;
+			bx::memSet(&pipelineState, 0, sizeof(PipelineState) );
+
+			VkIndexType currentIndexFormat = VK_INDEX_TYPE_MAX_ENUM;
+			uint64_t blendFactor = UINT64_MAX;
+
+			bool viewHasScissor = false;
+			bool restoreScissor = false;
+			Rect viewScissorRect;
+			viewScissorRect.clear();
+
+			const Rect framebufferRect(
+				  0
+				, 0
+				, bx::narrowCast<uint16_t>(fb.m_width)
+				, bx::narrowCast<uint16_t>(fb.m_height)
+				);
+
+			const uint64_t f0 = BGFX_STATE_BLEND_FACTOR;
+			const uint64_t f1 = BGFX_STATE_BLEND_INV_FACTOR;
+			const uint64_t f2 = BGFX_STATE_BLEND_FACTOR<<4;
+			const uint64_t f3 = BGFX_STATE_BLEND_INV_FACTOR<<4;
+			const uint64_t f4 = BGFX_STATE_BLEND_FACTOR<<8;
+			const uint64_t f5 = BGFX_STATE_BLEND_INV_FACTOR<<8;
+			const uint64_t f6 = BGFX_STATE_BLEND_FACTOR<<12;
+			const uint64_t f7 = BGFX_STATE_BLEND_INV_FACTOR<<12;
+
+			const uint64_t stateMask   = run.stateMask;
+			const uint64_t stencilMask = run.stencilMask;
+
+			SortKey key;
+			uint16_t view = UINT16_MAX;
+			const View* renderView = NULL;
+
+			// View of the draw before the chunk, to tell a view's first draw.
+			uint16_t prevView = UINT16_MAX;
+			if (_chunk.itemBegin > run.itemBegin)
+			{
+				SortKey prevKey;
+				prevKey.decode(_render->m_sortKeys[_chunk.itemBegin - 1], _render->m_viewRemap);
+				prevView = prevKey.m_view;
+			}
+
+			for (uint32_t item = _chunk.itemBegin; item < _chunk.itemEnd; ++item)
+			{
+				key.decode(_render->m_sortKeys[item], _render->m_viewRemap);
+
+				const uint32_t itemIdx       = _render->m_sortValues[item];
+				const RenderItem& renderItem = _render->m_renderItem[itemIdx];
+				const RenderDraw& draw       = renderItem.draw;
+				const uint32_t bindIdx       = draw.m_bindIdx;
+				const RenderBind& renderBind = _render->m_renderBind[bindIdx];
+
+				if (key.m_view != view)
+				{
+					const bool viewStart = item != _chunk.itemBegin || key.m_view != prevView;
+
+					view = key.m_view;
+					renderView = &_render->view(view);
+					viewState.setView(*renderView);
+					viewState.m_rect = renderView->m_rect;
+					currentProgram = BGFX_INVALID_HANDLE;
+					hasPredefined = false;
+
+					recordFlushUniformCache(storage, ucs, view);
+
+					const Rect& rect = renderView->m_rect;
+
+					Rect renderArea;
+					renderArea.setIntersect(renderView->m_clippedRect, framebufferRect);
+
+					const Rect scissorRect = renderView->m_scissor;
+					viewHasScissor  = !scissorRect.isZero();
+					viewScissorRect = viewHasScissor ? scissorRect : renderArea;
+					restoreScissor  = false;
+
+					VkViewport vp;
+					vp.x        =  float(rect.m_x);
+					vp.y        =  float(rect.m_y + rect.m_height);
+					vp.width    =  float(rect.m_width);
+					vp.height   = -float(rect.m_height);
+					vp.minDepth = renderView->m_minDepth;
+					vp.maxDepth = renderView->m_maxDepth;
+					vkCmdSetViewport(cmd, 0, 1, &vp);
+
+					VkRect2D rc;
+					rc.offset.x      = viewScissorRect.m_x;
+					rc.offset.y      = viewScissorRect.m_y;
+					rc.extent.width  = viewScissorRect.m_width;
+					rc.extent.height = viewScissorRect.m_height;
+					vkCmdSetScissor(cmd, 0, 1, &rc);
+
+					if (viewStart)
+					{
+						const Clear& clr = renderView->m_clear;
+
+						if (view == run.firstView)
+						{
+							if (run.partialColorClear)
+							{
+								Clear colorClr = clr;
+								colorClr.m_flags &= ~(BGFX_CLEAR_DEPTH|BGFX_CLEAR_STENCIL);
+								clearQuad(cmd, run.fbh, renderArea, colorClr, _render->m_colorPalette);
+							}
+						}
+						else if (BGFX_CLEAR_NONE != clr.m_flags)
+						{
+							Rect clearRect;
+							clearRect.setIntersect(renderArea, viewScissorRect);
+							clearQuad(cmd, run.fbh, clearRect, clr, _render->m_colorPalette);
+						}
+					}
+
+					if (m_variableRateShadingSupported)
+					{
+						VkFragmentShadingRateCombinerOpKHR combinerOp[] =
+						{
+							VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+							VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
+						};
+
+						vkCmdSetFragmentShadingRateKHR(
+							  cmd
+							, &s_shadingRate[renderView->m_shadingRate].fragmentSize
+							, combinerOp
+							);
+					}
+				}
+
+				recordApplyUniforms(storage, _render->m_uniformBuffer[draw.m_uniformIdx], draw.m_uniformBegin, draw.m_uniformEnd);
+
+				{
+					const bool occluded = true
+						&& isValid(draw.m_occlusionQuery)
+						&& !isVisible(_render, draw.m_occlusionQuery, 0 != (draw.m_submitFlags & BGFX_SUBMIT_INTERNAL_OCCLUSION_VISIBLE) )
+						;
+
+					if (occluded
+					||  0 == draw.m_streamMask
+					||  _render->m_frameCache.isZeroArea(viewScissorRect, draw.m_scissor) )
+					{
+						continue;
+					}
+				}
+
+				const uint64_t state = draw.m_stateFlags & stateMask;
+				const uint32_t sampleMask = renderView->m_sampleMask & draw.m_sampleMask;
+				const uint64_t stencil = draw.m_stencil & stencilMask;
+				const uint64_t changedFlags = currentState.m_stateFlags ^ state;
+				currentState.m_stateFlags = state;
+
+				const bool bindAttribs = hasVertexStreamChanged(currentState, draw);
+
+				currentState.m_streamMask         = draw.m_streamMask;
+				currentState.m_instanceDataBuffer = draw.m_instanceDataBuffer;
+				currentState.m_instanceDataOffset = draw.m_instanceDataOffset;
+				currentState.m_instanceDataStride = draw.m_instanceDataStride;
+
+				const VertexLayout* layouts[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+				VkBuffer streamBuffers[BGFX_CONFIG_MAX_VERTEX_STREAMS + 1];
+				VkDeviceSize streamOffsets[BGFX_CONFIG_MAX_VERTEX_STREAMS + 1];
+				uint8_t numStreams = 0;
+				uint32_t numVertices = draw.m_numVertices;
+				if (UINT32_MAX != draw.m_streamMask)
+				{
+					for (bx::BitMaskToIndexIteratorT it(draw.m_streamMask)
+						; !it.isDone()
+						; it.next(), numStreams++
+						)
+					{
+						const uint8_t idx = it.getIndex();
+
+						currentState.m_stream[idx] = draw.m_stream[idx];
+
+						const VertexBufferHandle handle = draw.m_stream[idx].m_handle;
+						const VertexBufferVK& vb = m_vertexBuffers[handle.idx];
+						const uint16_t decl = isValid(draw.m_stream[idx].m_layoutHandle)
+							? draw.m_stream[idx].m_layoutHandle.idx
+							: vb.m_layoutHandle.idx
+							;
+						const VertexLayout& layout = m_vertexLayouts[decl];
+						const uint32_t stride = layout.m_stride;
+
+						streamBuffers[numStreams] = m_vertexBuffers[handle.idx].m_buffer;
+						streamOffsets[numStreams] = draw.m_stream[idx].m_startVertex * stride;
+						layouts[numStreams]       = &layout;
+
+						numVertices = bx::min(UINT32_MAX == draw.m_numVertices
+							? vb.m_size/stride
+							: draw.m_numVertices
+							, numVertices
+							);
+					}
+				}
+
+				if (bindAttribs)
+				{
+					uint32_t numVertexBuffers = numStreams;
+
+					if (isValid(draw.m_instanceDataBuffer) )
+					{
+						streamOffsets[numVertexBuffers] = draw.m_instanceDataOffset;
+						streamBuffers[numVertexBuffers] = m_vertexBuffers[draw.m_instanceDataBuffer.idx].m_buffer;
+						numVertexBuffers++;
+					}
+
+					if (0 < numVertexBuffers)
+					{
+						vkCmdBindVertexBuffers(
+							  cmd
+							, 0
+							, numVertexBuffers
+							, &streamBuffers[0]
+							, streamOffsets
+							);
+					}
+				}
+
+				const uint8_t numInstanceData = uint8_t(draw.m_instanceDataStride/16);
+
+				VkPipeline pipeline;
+
+				const DepthControl& depthControl = (UINT16_MAX != draw.m_depthBias)
+					? _render->m_frameCache.m_depthBiasCache.m_cache[draw.m_depthBias]
+					: renderView->m_depthBias
+					;
+
+				if (pipelineState.valid
+				&&  pipelineState.state           == state
+				&&  pipelineState.rgba            == draw.m_rgba
+				&&  pipelineState.sampleMask      == sampleMask
+				&&  pipelineState.stencil         == stencil
+				&&  pipelineState.program         == key.m_program.idx
+				&&  pipelineState.numStreams      == numStreams
+				&&  pipelineState.numInstanceData == numInstanceData
+				&&  0 == bx::memCmp(&pipelineState.depthControl, &depthControl, sizeof(depthControl) )
+				&&  0 == bx::memCmp(pipelineState.layouts, layouts, numStreams*sizeof(layouts[0]) ) )
+				{
+					pipeline = pipelineState.pipeline;
+				}
+				else
+				{
+					const bool depthClamp = depthControl.m_depthClamp;
+
+					pipeline = getPipelineFb(run.fbh
+						, state
+						, draw.m_rgba
+						, stencil
+						, numStreams
+						, layouts
+						, key.m_program
+						, numInstanceData
+						, depthClamp
+						, depthControl.m_constant
+						, depthControl.m_slopeScale
+						, depthControl.m_clamp
+						, sampleMask
+						);
+
+					bx::memCopy(pipelineState.layouts, layouts, numStreams*sizeof(layouts[0]) );
+					pipelineState.pipeline        = pipeline;
+					pipelineState.state           = state;
+					pipelineState.stencil         = stencil;
+					pipelineState.rgba            = draw.m_rgba;
+					pipelineState.sampleMask      = sampleMask;
+					pipelineState.program         = key.m_program.idx;
+					pipelineState.numStreams      = numStreams;
+					pipelineState.numInstanceData = numInstanceData;
+					pipelineState.depthControl    = depthControl;
+					pipelineState.valid           = true;
+				}
+
+				if (currentPipeline != pipeline)
+				{
+					currentPipeline = pipeline;
+					vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+				}
+
+				const bool hasStencil = stencilEnabled(stencil);
+
+				if (hasStencil
+				&&  currentState.m_stencil != stencil)
+				{
+					currentState.m_stencil = stencil;
+
+					const uint32_t fstencil = unpackStencil(0, stencil);
+					const uint32_t ref = (fstencil&BGFX_STENCIL_FUNC_REF_MASK)>>BGFX_STENCIL_FUNC_REF_SHIFT;
+					const uint32_t rmask = (fstencil&BGFX_STENCIL_FUNC_RMASK_MASK)>>BGFX_STENCIL_FUNC_RMASK_SHIFT;
+					vkCmdSetStencilReference(cmd, VK_STENCIL_FRONT_AND_BACK, ref);
+					vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FRONT_AND_BACK, rmask);
+					vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FRONT_AND_BACK, unpackStencilWriteMask(stencil) );
+				}
+
+				const bool hasFactor = 0
+					|| f0 == (draw.m_stateFlags & f0)
+					|| f1 == (draw.m_stateFlags & f1)
+					|| f2 == (draw.m_stateFlags & f2)
+					|| f3 == (draw.m_stateFlags & f3)
+					|| f4 == (draw.m_stateFlags & f4)
+					|| f5 == (draw.m_stateFlags & f5)
+					|| f6 == (draw.m_stateFlags & f6)
+					|| f7 == (draw.m_stateFlags & f7)
+					;
+
+				if (hasFactor
+				&&  blendFactor != draw.m_rgba)
+				{
+					blendFactor = draw.m_rgba;
+
+					float bf[4];
+					bf[0] = ( (draw.m_rgba>>24)     )/255.0f;
+					bf[1] = ( (draw.m_rgba>>16)&0xff)/255.0f;
+					bf[2] = ( (draw.m_rgba>> 8)&0xff)/255.0f;
+					bf[3] = ( (draw.m_rgba    )&0xff)/255.0f;
+					vkCmdSetBlendConstants(cmd, bf);
+				}
+
+				const uint16_t scissor = draw.m_scissor;
+
+				if (currentState.m_scissor != scissor)
+				{
+					currentState.m_scissor = scissor;
+
+					if (UINT16_MAX == scissor)
+					{
+						if (restoreScissor
+						||  viewHasScissor)
+						{
+							restoreScissor = false;
+							VkRect2D rc;
+							rc.offset.x      = viewScissorRect.m_x;
+							rc.offset.y      = viewScissorRect.m_y;
+							rc.extent.width  = viewScissorRect.m_width;
+							rc.extent.height = viewScissorRect.m_height;
+							vkCmdSetScissor(cmd, 0, 1, &rc);
+						}
+					}
+					else
+					{
+						restoreScissor = true;
+						Rect scissorRect;
+						scissorRect.setIntersect(viewScissorRect, _render->m_frameCache.m_rectCache.m_cache[scissor]);
+
+						VkRect2D rc;
+						rc.offset.x      = scissorRect.m_x;
+						rc.offset.y      = scissorRect.m_y;
+						rc.extent.width  = scissorRect.m_width;
+						rc.extent.height = scissorRect.m_height;
+						vkCmdSetScissor(cmd, 0, 1, &rc);
+					}
+				}
+
+				bool constantsChanged = false;
+				if (draw.m_uniformBegin < draw.m_uniformEnd
+				||  currentProgram.idx != key.m_program.idx
+				||  BGFX_STATE_ALPHA_REF_MASK & changedFlags)
+				{
+					currentProgram = key.m_program;
+					const ProgramVK& program = m_program[currentProgram.idx];
+
+					const UniformBuffer* vcb = program.m_vsh->m_constantBuffer;
+					if (NULL != vcb)
+					{
+						recordCommit(_worker, storage, *vcb);
+					}
+
+					if (NULL != program.m_fsh)
+					{
+						const UniformBuffer* fcb = program.m_fsh->m_constantBuffer;
+						if (NULL != fcb)
+						{
+							recordCommit(_worker, storage, *fcb);
+						}
+					}
+
+					hasPredefined = 0 < program.m_numPredefined;
+					constantsChanged = true;
+				}
+
+				const ProgramVK& program = m_program[currentProgram.idx];
+
+				if (hasPredefined)
+				{
+					uint32_t ref = (draw.m_stateFlags & BGFX_STATE_ALPHA_REF_MASK) >> BGFX_STATE_ALPHA_REF_SHIFT;
+					viewState.m_alphaRef = ref / 255.0f;
+					viewState.setPredefined<4>(&_worker, view, *renderView, program, _render, draw);
+				}
+
+				if (VK_NULL_HANDLE != program.m_descriptorSetLayout)
+				{
+					const uint32_t vsSize = program.m_vsh->m_size;
+					const uint32_t fsSize = NULL != program.m_fsh ? program.m_fsh->m_size : 0;
+
+					if (constantsChanged
+					||  hasPredefined)
+					{
+						currentSbo        = {};
+						currentNumOffsets = 0;
+
+						if (0 < vsSize || 0 < fsSize)
+						{
+							_worker.m_scratch.write(currentSbo, _worker.m_vsScratch, vsSize, _worker.m_fsScratch, fsSize);
+							currentNumOffsets = (0 < vsSize) + (0 < fsSize);
+						}
+					}
+
+					const ChunkedScratchBufferOffset& sbo = currentSbo;
+					const uint32_t numOffsets = currentNumOffsets;
+
+					bx::HashMurmur2A hash;
+					hash.begin();
+					hash.add(program.m_descriptorSetLayout);
+					hash.add(program.m_msaaMask);
+					hash.add(bindIdx);
+					hash.add(sbo.buffer);
+					hash.add(vsSize);
+					hash.add(fsSize);
+
+					if (VK_IMAGE_LAYOUT_UNDEFINED != run.readOnlyDepthLayout)
+					{
+						hash.add(run.readOnlyDepthLayout);
+					}
+
+					const uint32_t bindHash = hash.end();
+
+					if (currentBindHash != bindHash)
+					{
+						currentBindHash = bindHash;
+
+						RecordWorkerVK::DescriptorSetMap::const_iterator it = _worker.m_descriptorSetMap.find(bindHash);
+						if (it == _worker.m_descriptorSetMap.end() )
+						{
+							VkDescriptorSet descriptorSet = getDescriptorSet(
+								  program
+								, renderBind
+								, sbo.buffer
+								, _render->m_colorPalette
+								, &_worker
+								, &run
+								, &_chunk
+								);
+
+							_worker.m_descriptorSetMap.insert(stl::make_pair(bindHash, descriptorSet) );
+							currentDescriptorSet = descriptorSet;
+
+							_chunk.numDescriptorSets++;
+						}
+						else
+						{
+							currentDescriptorSet = it->second;
+						}
+					}
+
+					vkCmdBindDescriptorSets(
+						  cmd
+						, VK_PIPELINE_BIND_POINT_GRAPHICS
+						, program.m_pipelineLayout
+						, 0
+						, 1
+						, &currentDescriptorSet
+						, numOffsets
+						, sbo.offsets
+						);
+				}
+
+				VkBuffer bufferIndirect = VK_NULL_HANDLE;
+				VkBuffer bufferNumIndirect = VK_NULL_HANDLE;
+				uint32_t numDrawIndirect = 0;
+				uint32_t bufferOffsetIndirect = 0;
+				uint32_t bufferNumOffsetIndirect = 0;
+				if (isValid(draw.m_indirectBuffer) )
+				{
+					const VertexBufferVK& vb = m_vertexBuffers[draw.m_indirectBuffer.idx];
+					bufferIndirect = vb.m_buffer;
+					numDrawIndirect = UINT32_MAX == draw.m_numIndirect
+						? vb.m_size / BGFX_CONFIG_DRAW_INDIRECT_STRIDE
+						: draw.m_numIndirect
+						;
+					bufferOffsetIndirect = draw.m_startIndirect * BGFX_CONFIG_DRAW_INDIRECT_STRIDE;
+
+					if (isValid(draw.m_numIndirectBuffer) )
+					{
+						bufferNumIndirect = m_indexBuffers[draw.m_numIndirectBuffer.idx].m_buffer;
+						bufferNumOffsetIndirect = draw.m_numIndirectIndex * sizeof(uint32_t);
+					}
+				}
+
+				const uint8_t primIndex = uint8_t( (draw.m_stateFlags & BGFX_STATE_PT_MASK) >> BGFX_STATE_PT_SHIFT);
+				const PrimInfo& prim = s_primInfo[primIndex];
+
+				uint32_t numPrimsSubmitted = 0;
+				uint32_t numIndices = 0;
+
+				if (!isValid(draw.m_indexBuffer) )
+				{
+					numPrimsSubmitted = numVertices / prim.m_div - prim.m_sub;
+
+					if (isValid(draw.m_indirectBuffer) )
+					{
+						if (isValid(draw.m_numIndirectBuffer) )
+						{
+							vkCmdDrawIndirectCountKHR(
+								  cmd
+								, bufferIndirect
+								, bufferOffsetIndirect
+								, bufferNumIndirect
+								, bufferNumOffsetIndirect
+								, numDrawIndirect
+								, BGFX_CONFIG_DRAW_INDIRECT_STRIDE
+								);
+						}
+						else
+						{
+							vkCmdDrawIndirect(
+								  cmd
+								, bufferIndirect
+								, bufferOffsetIndirect
+								, numDrawIndirect
+								, BGFX_CONFIG_DRAW_INDIRECT_STRIDE
+								);
+						}
+					}
+					else
+					{
+						vkCmdDraw(
+							  cmd
+							, numVertices
+							, draw.m_numInstances
+							, 0
+							, 0
+							);
+					}
+				}
+				else
+				{
+					const bool isIndex16          = draw.isIndex16();
+					const uint32_t indexSize      = isIndex16 ? 2 : 4;
+					const VkIndexType indexFormat = isIndex16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+					const BufferVK& ib            = m_indexBuffers[draw.m_indexBuffer.idx];
+
+					numIndices = UINT32_MAX == draw.m_numIndices
+						? ib.m_size / indexSize
+						: draw.m_numIndices
+						;
+
+					numPrimsSubmitted = numIndices / prim.m_div - prim.m_sub;
+
+					if (currentState.m_indexBuffer.idx != draw.m_indexBuffer.idx
+					||  currentIndexFormat != indexFormat)
+					{
+						currentState.m_indexBuffer = draw.m_indexBuffer;
+						currentIndexFormat = indexFormat;
+
+						vkCmdBindIndexBuffer(
+							  cmd
+							, m_indexBuffers[draw.m_indexBuffer.idx].m_buffer
+							, 0
+							, indexFormat
+							);
+					}
+
+					if (isValid(draw.m_indirectBuffer) )
+					{
+						if (isValid(draw.m_numIndirectBuffer) )
+						{
+							vkCmdDrawIndexedIndirectCountKHR(
+								  cmd
+								, bufferIndirect
+								, bufferOffsetIndirect
+								, bufferNumIndirect
+								, bufferNumOffsetIndirect
+								, numDrawIndirect
+								, BGFX_CONFIG_DRAW_INDIRECT_STRIDE
+								);
+						}
+						else
+						{
+							vkCmdDrawIndexedIndirect(
+								  cmd
+								, bufferIndirect
+								, bufferOffsetIndirect
+								, numDrawIndirect
+								, BGFX_CONFIG_DRAW_INDIRECT_STRIDE
+								);
+						}
+					}
+					else
+					{
+						vkCmdDrawIndexed(
+							  cmd
+							, numIndices
+							, draw.m_numInstances
+							, draw.m_startIndex
+							, 0
+							, 0
+							);
+					}
+				}
+
+				const uint32_t numPrimsRendered = numPrimsSubmitted*draw.m_numInstances;
+
+				_chunk.statsNumPrimsSubmitted[primIndex] += numPrimsSubmitted;
+				_chunk.statsNumPrimsRendered[primIndex]  += numPrimsRendered;
+				_chunk.statsNumInstances[primIndex]      += draw.m_numInstances;
+				_chunk.statsNumIndices                   += numIndices;
+			}
+
+			VK_CHECK(vkEndCommandBuffer(cmd) );
+		}
+
+		// Returns the parallel run that starts at this draw, if any.
+		const RecordRunVK* recordRunAt(uint16_t _view, uint32_t _item) const
+		{
+			const uint16_t idx = m_recRunAtView[_view];
+
+			if (UINT16_MAX != idx
+			&&  m_recRuns[idx].itemBegin == _item)
+			{
+				return &m_recRuns[idx];
+			}
+
+			return NULL;
+		}
+
+		void recordWaitChunk(uint32_t _chunk)
+		{
+			const uint32_t worker = m_recChunks[_chunk].worker;
+
+			while (m_recWaitNext[worker] <= _chunk)
+			{
+				m_recWorker[worker]->m_done.wait();
+				m_recWaitNext[worker] += m_recNumWorkers;
+			}
+		}
+
+		// Waits for the run's chunks and moves the textures they sample to the
+		// layouts their descriptors use; called before the run's render pass.
+		void recordWaitRun(const RecordRunVK& _run)
+		{
+			BGFX_PROFILER_SCOPE("RendererContextVK::recordWaitRun", kColorWait);
+
+			const FrameBufferVK& fb = m_frameBuffers[_run.fbh.idx];
+
+			for (uint32_t cc = _run.chunkBegin; cc < _run.chunkEnd; ++cc)
+			{
+				recordWaitChunk(cc);
+
+				for (const RecordTextureLayoutVK& tl : m_recChunks[cc].layouts)
+				{
+					bool attachment = tl.texture == fb.m_depth.idx;
+
+					for (uint8_t ii = 0; ii < fb.m_num; ++ii)
+					{
+						attachment = attachment || tl.texture == fb.m_texture[ii].idx;
+					}
+
+					if (!attachment)
+					{
+						m_textures[tl.texture].setState(m_commandBuffer, tl.layout);
+					}
+				}
+			}
+		}
+
+		void recordExecuteRun(const RecordRunVK& _run, uint32_t* _statsNumPrimsSubmitted, uint32_t* _statsNumPrimsRendered, uint32_t* _statsNumInstances, uint32_t& _statsNumIndices, uint32_t& _descriptorSetCount)
+		{
+			m_recExecute.clear();
+
+			for (uint32_t cc = _run.chunkBegin; cc < _run.chunkEnd; ++cc)
+			{
+				const RecordChunkVK& chunk = m_recChunks[cc];
+				m_recExecute.push_back(chunk.commandBuffer);
+
+				for (uint32_t ii = 0; ii < BX_COUNTOF(s_primInfo); ++ii)
+				{
+					_statsNumPrimsSubmitted[ii] += chunk.statsNumPrimsSubmitted[ii];
+					_statsNumPrimsRendered[ii]  += chunk.statsNumPrimsRendered[ii];
+					_statsNumInstances[ii]      += chunk.statsNumInstances[ii];
+				}
+
+				_statsNumIndices    += chunk.statsNumIndices;
+				_descriptorSetCount += chunk.numDescriptorSets;
+			}
+
+			vkCmdExecuteCommands(m_commandBuffer, uint32_t(m_recExecute.size() ), m_recExecute.data() );
+			vkCmdEndRenderPass(m_commandBuffer);
+		}
+
+		// Waits for every chunk (a run the serial loop did not execute leaves
+		// its chunks unused) and ends the workers' uniform scratch frame.
+		void recordFinish()
+		{
+			for (uint32_t cc = 0; cc < m_recNumChunks; ++cc)
+			{
+				recordWaitChunk(cc);
+			}
+
+			m_recNumChunks = 0;
+
+			for (uint32_t ii = 0; ii < kRecordMaxWorkers; ++ii)
+			{
+				if (NULL != m_recWorker[ii])
+				{
+					m_recWorker[ii]->m_scratch.end();
+				}
+			}
+		}
+
 
 		void kick(bool _finishAll = false)
 		{
@@ -5802,6 +7585,8 @@ VK_IMPORT_DEVICE
 		VkResult allocateMemory(const VkMemoryRequirements* requirements, VkMemoryPropertyFlags propertyFlags, DeviceMemoryAllocationVK* memory, bool _forcePrivateDeviceAllocation)
 		{
 			BGFX_PROFILER_SCOPE("RendererContextVK::allocateMemory", kColorResource);
+
+			bx::MutexScope recLock(m_recAllocMutex);
 
 			// Forcing the use of a private device allocation for a certain memory allocation
 			// can be desirable when memory mapping the allocation. A memory allocation
@@ -6270,9 +8055,58 @@ VK_IMPORT_DEVICE
 
 		FrameBufferHandle m_fbh;
 		VkImageLayout     m_readOnlyDepthLayout;
+
+		// OpenSLRR (#719): parallel view recording. See RecordRunVK.
+		static constexpr uint32_t kRecordMaxWorkers      = 8;
+		static constexpr uint32_t kRecordMinFrameItems   = 256;
+		static constexpr uint32_t kRecordMinRunItems     = 48;
+		static constexpr uint32_t kRecordMinChunkItems   = 64;
+		static constexpr uint32_t kRecordChunksPerWorker = 3;
+
+		RecordWorkerVK* m_recWorker[kRecordMaxWorkers] = {};
+		uint32_t m_recWaitNext[kRecordMaxWorkers] = {};
+		uint32_t m_recNumWorkers = UINT32_MAX;
+
+		// Shared caches a worker reaches: pipelines, samplers, image views; and
+		// device memory (a worker's uniform scratch buffer can grow).
+		bx::Mutex m_recCacheMutex;
+		bx::Mutex m_recAllocMutex;
+
+		bool     m_recUniformLayoutDirty = true;
+		uint32_t m_recUniformBytes = 0;
+		uint32_t m_recUniformSize[BGFX_CONFIG_MAX_UNIFORMS] = {};
+		uint32_t m_recUniformOffset[BGFX_CONFIG_MAX_UNIFORMS] = {};
+
+		stl::vector<RecordRunVK>     m_recRuns;
+		stl::vector<RecordChunkVK>   m_recChunks;
+		stl::vector<uint8_t>         m_recSnapshots;
+		stl::vector<VkCommandBuffer> m_recExecute;
+		uint32_t m_recNumChunks = 0;
+		Frame*   m_recFrame = NULL;
+		uint32_t m_recSlot  = 0;
+		uint16_t m_recRunAtView[BGFX_CONFIG_MAX_VIEWS];
 	};
 
 	static RendererContextVK* s_renderVK;
+
+	int32_t recordWorkerThread(bx::Thread* /*_thread*/, void* _userData)
+	{
+		RecordWorkerVK* worker = (RecordWorkerVK*)_userData;
+
+		for (;;)
+		{
+			worker->m_start.wait();
+
+			if (worker->m_exit)
+			{
+				break;
+			}
+
+			s_renderVK->recordWorkerFrame(*worker);
+		}
+
+		return 0;
+	}
 
 	bool videoIsExtensionSupported(RendererContextVK* _renderer, const char* _name)
 	{
@@ -11339,6 +13173,8 @@ VK_DESTROY
 
 	void CommandQueueVK::release(uint64_t _handle, VkObjectType _type)
 	{
+		bx::MutexScope lock(m_releaseMutex);
+
 		Resource resource;
 		resource.m_type = _type;
 		resource.m_handle = _handle;
@@ -11937,6 +13773,11 @@ VK_DESTROY
 		VkPipeline currentPipeline = VK_NULL_HANDLE;
 		VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
 		uint32_t currentBindHash = 0;
+		// OpenSLRR (#719): constants of the last draw, bound again when a draw
+		// changes only its bindings (same program, no uniform update), instead
+		// of an uninitialized buffer and no dynamic offsets.
+		ChunkedScratchBufferOffset currentSbo = {};
+		uint32_t currentNumOffsets = 0;
 		uint32_t descriptorSetCount = 0;
 
 		struct PipelineState
@@ -12019,6 +13860,13 @@ VK_DESTROY
 			);
 
 		m_occlusionQuery.flush(_render);
+
+		recordBeginFrame();
+
+		const bool recParallel = true
+			&& 0 == (_render->m_debug&BGFX_DEBUG_IFH)
+			&& recordPlan(_render, profiler.m_enabled)
+			;
 
 		if (0 == (_render->m_debug&BGFX_DEBUG_IFH) )
 		{
@@ -12117,6 +13965,11 @@ VK_DESTROY
 
 					isFrameBufferValid = fb.isRenderable();
 
+					const RecordRunVK* recRun = isFrameBufferValid && recParallel
+						? recordRunAt(view, uint32_t(item - 1) )
+						: NULL
+						;
+
 					if (isFrameBufferValid)
 					{
 						const Clear& clr = renderView->m_clear;
@@ -12171,6 +14024,13 @@ VK_DESTROY
 						rc.extent.width  = viewScissorRect.m_width;
 						rc.extent.height = viewScissorRect.m_height;
 						vkCmdSetScissor(m_commandBuffer, 0, 1, &rc);
+
+						if (NULL != recRun
+						&&  beginRenderPass)
+						{
+							vkCmdEndRenderPass(m_commandBuffer);
+							beginRenderPass = false;
+						}
 
 						if (!beginRenderPass)
 						{
@@ -12261,10 +14121,19 @@ VK_DESTROY
 							rpbi.clearValueCount = mrt;
 							rpbi.pClearValues = clearValues;
 
-							vkCmdBeginRenderPass(m_commandBuffer, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+							if (NULL != recRun)
+							{
+								recordWaitRun(*recRun);
+							}
+
+							vkCmdBeginRenderPass(m_commandBuffer, &rpbi, NULL != recRun
+								? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS
+								: VK_SUBPASS_CONTENTS_INLINE
+								);
 							beginRenderPass = true;
 
-							if (partialColorClear)
+							if (partialColorClear
+							&&  NULL == recRun)
 							{
 								Clear colorClr = clr;
 								colorClr.m_flags &= ~(BGFX_CLEAR_DEPTH|BGFX_CLEAR_STENCIL);
@@ -12282,7 +14151,8 @@ VK_DESTROY
 							}
 						}
 
-						if (m_variableRateShadingSupported)
+						if (m_variableRateShadingSupported
+						&&  NULL == recRun)
 						{
 							VkFragmentShadingRateCombinerOpKHR combinerOp[] =
 							{
@@ -12296,6 +14166,48 @@ VK_DESTROY
 								, combinerOp
 								);
 						}
+					}
+
+					if (NULL != recRun)
+					{
+						// The workers recorded the run's draws: execute them, then
+						// bring the uniform storage and the loop to the run's end.
+						recordExecuteRun(*recRun, statsNumPrimsSubmitted, statsNumPrimsRendered, statsNumInstances, statsNumIndices, descriptorSetCount);
+						beginRenderPass = false;
+
+						for (uint32_t ii = recRun->itemBegin; ii < recRun->itemEnd; ++ii)
+						{
+							key.decode(_render->m_sortKeys[ii], _render->m_viewRemap);
+
+							if (key.m_view != view)
+							{
+								view = key.m_view;
+								submitUniformCache(ucs, view);
+							}
+
+							const RenderDraw& runDraw = _render->m_renderItem[_render->m_sortValues[ii] ].draw;
+							rendererUpdateUniforms(this, _render->m_uniformBuffer[runDraw.m_uniformIdx], runDraw.m_uniformBegin, runDraw.m_uniformEnd);
+						}
+
+						statsKeyType[0] += recRun->itemEnd - recRun->itemBegin - 1;
+
+						renderView = &_render->view(view);
+						viewState.setView(*renderView);
+						viewState.m_rect = renderView->m_rect;
+
+						currentState.clear();
+						currentState.m_stateFlags = BGFX_STATE_NONE;
+						currentState.m_stencil    = packStencil(BGFX_STENCIL_NONE, BGFX_STENCIL_NONE);
+						currentProgram     = BGFX_INVALID_HANDLE;
+						hasPredefined      = false;
+						currentPipeline    = VK_NULL_HANDLE;
+						currentBindHash    = 0;
+						currentIndexFormat = VK_INDEX_TYPE_MAX_ENUM;
+						blendFactor        = UINT64_MAX;
+						restoreScissor     = false;
+
+						item = int32_t(recRun->itemEnd);
+						continue;
 					}
 				}
 
@@ -12373,20 +14285,23 @@ VK_DESTROY
 
 					if (VK_NULL_HANDLE != program.m_descriptorSetLayout)
 					{
-						ChunkedScratchBufferOffset sbo;
-
 						const uint32_t vsSize = program.m_vsh->m_size;
-						uint32_t numOffsets = 0;
 
 						if (constantsChanged
 						||  hasPredefined)
 						{
+							currentSbo        = {};
+							currentNumOffsets = 0;
+
 							if (vsSize > 0)
 							{
-								uniformScratchBuffer.write(sbo, m_vsScratch, vsSize);
-								numOffsets = 1;
+								uniformScratchBuffer.write(currentSbo, m_vsScratch, vsSize);
+								currentNumOffsets = 1;
 							}
 						}
+
+						const ChunkedScratchBufferOffset& sbo = currentSbo;
+						const uint32_t numOffsets = currentNumOffsets;
 
 						bx::HashMurmur2A hash;
 						hash.begin();
@@ -12734,20 +14649,24 @@ VK_DESTROY
 
 					if (VK_NULL_HANDLE != program.m_descriptorSetLayout)
 					{
-						ChunkedScratchBufferOffset sbo;
-
 						const uint32_t vsSize = program.m_vsh->m_size;
 						const uint32_t fsSize = NULL != program.m_fsh ? program.m_fsh->m_size : 0;
-						uint32_t numOffsets = 0;
 
-						if (true
-						&& (constantsChanged || hasPredefined)
-						&& (0 < vsSize || 0 < fsSize)
-						   )
+						if (constantsChanged
+						||  hasPredefined)
 						{
-							uniformScratchBuffer.write(sbo, m_vsScratch, vsSize, m_fsScratch, fsSize);
-							numOffsets = (0 < vsSize) + (0 < fsSize);
+							currentSbo        = {};
+							currentNumOffsets = 0;
+
+							if (0 < vsSize || 0 < fsSize)
+							{
+								uniformScratchBuffer.write(currentSbo, m_vsScratch, vsSize, m_fsScratch, fsSize);
+								currentNumOffsets = (0 < vsSize) + (0 < fsSize);
+							}
 						}
+
+						const ChunkedScratchBufferOffset& sbo = currentSbo;
+						const uint32_t numOffsets = currentNumOffsets;
 
 						bx::HashMurmur2A hash;
 						hash.begin();
@@ -13233,6 +15152,7 @@ VK_DESTROY
 
 		m_presentElapsed = 0;
 
+		recordFinish();
 		uniformScratchBuffer.end();
 
 		{

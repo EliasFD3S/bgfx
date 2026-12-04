@@ -180,6 +180,7 @@
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdPipelineBarrier);                       \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdBeginRenderPass);                       \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdEndRenderPass);                         \
+			VK_IMPORT_DEVICE_FUNC(false, vkCmdExecuteCommands);                       \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdSetViewport);                           \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdDraw);                                  \
 			VK_IMPORT_DEVICE_FUNC(false, vkCmdDrawIndexed);                           \
@@ -1035,6 +1036,9 @@ VK_DESTROY_FUNC(DescriptorSet);
 		stl::vector<DeviceMemoryAllocationVK> m_recycleAllocs[BGFX_CONFIG_MAX_FRAME_LATENCY];
 		typedef stl::vector<TextureHandle> ExternalTextureArray;
 		ExternalTextureArray m_external;
+
+		// OpenSLRR (#719): record workers release image views evicted from the cache.
+		bx::Mutex m_releaseMutex;
 
 	private:
 		template<typename Ty>
