@@ -5962,8 +5962,11 @@ VK_IMPORT_DEVICE
 				numCpus = 4;
 			}
 
-			// Leave one CPU to the render thread and one to the API thread.
-			return numCpus <= 2 ? 0 : bx::min<uint32_t>(4, numCpus - 2);
+			// Below 8 CPUs the workers take CPU time from the application's own
+			// threads: on 4 cores the render thread got 1.4 ms shorter but the
+			// frame 0.9 ms longer. Above, leave four CPUs to the render thread,
+			// the API thread and the application.
+			return numCpus < 8 ? 0 : bx::min<uint32_t>(4, numCpus - 4);
 		}
 
 		void recordInit()
