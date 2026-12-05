@@ -3062,6 +3062,8 @@ VK_IMPORT_DEVICE
 			vkDestroy(m_pipelineCache);
 			vkDestroy(m_lowLatencySemaphore);
 
+			flushDescriptorCache(false);
+
 			for (uint32_t ii = 0; ii < m_maxFrameLatency; ++ii)
 			{
 				for (uint32_t jj = 0; jj < m_numDescriptorPools[ii]; ++jj)
@@ -3154,6 +3156,8 @@ VK_IMPORT_DEVICE
 
 		void destroyIndexBuffer(IndexBufferHandle _handle) override
 		{
+			// A buffer bound for compute access can be in a cached descriptor set.
+			m_dsCacheDirty |= 0 != (m_indexBuffers[_handle.idx].m_flags & BGFX_BUFFER_COMPUTE_READ_WRITE);
 			m_indexBuffers[_handle.idx].destroy();
 			m_indexBuffers.release(_handle.idx);
 		}
@@ -3176,6 +3180,8 @@ VK_IMPORT_DEVICE
 
 		void destroyVertexBuffer(VertexBufferHandle _handle) override
 		{
+			// A buffer bound for compute access can be in a cached descriptor set.
+			m_dsCacheDirty |= 0 != (m_vertexBuffers[_handle.idx].m_flags & BGFX_BUFFER_COMPUTE_READ_WRITE);
 			m_vertexBuffers[_handle.idx].destroy();
 			m_vertexBuffers.release(_handle.idx);
 		}
@@ -3192,6 +3198,8 @@ VK_IMPORT_DEVICE
 
 		void destroyDynamicIndexBuffer(IndexBufferHandle _handle) override
 		{
+			// A buffer bound for compute access can be in a cached descriptor set.
+			m_dsCacheDirty |= 0 != (m_indexBuffers[_handle.idx].m_flags & BGFX_BUFFER_COMPUTE_READ_WRITE);
 			m_indexBuffers[_handle.idx].destroy();
 			m_indexBuffers.release(_handle.idx);
 		}
@@ -3209,6 +3217,8 @@ VK_IMPORT_DEVICE
 
 		void destroyDynamicVertexBuffer(VertexBufferHandle _handle) override
 		{
+			// A buffer bound for compute access can be in a cached descriptor set.
+			m_dsCacheDirty |= 0 != (m_vertexBuffers[_handle.idx].m_flags & BGFX_BUFFER_COMPUTE_READ_WRITE);
 			m_vertexBuffers[_handle.idx].destroy();
 			m_vertexBuffers.release(_handle.idx);
 		}
@@ -3233,6 +3243,7 @@ VK_IMPORT_DEVICE
 
 		void destroyProgram(ProgramHandle _handle) override
 		{
+			m_dsCacheDirty = true;
 			m_program[_handle.idx].destroy();
 			m_program.release(_handle.idx);
 		}
@@ -3357,6 +3368,7 @@ VK_IMPORT_DEVICE
 
 		void destroyTexture(TextureHandle _handle) override
 		{
+			m_dsCacheDirty = true;
 			m_imageViewCache.invalidateWithParent(_handle.idx);
 			m_textures[_handle.idx].destroy();
 			m_textures.release(_handle.idx);
@@ -3879,6 +3891,7 @@ VK_IMPORT_DEVICE
 			if (m_maxAnisotropy != maxAnisotropy)
 			{
 				m_maxAnisotropy = maxAnisotropy;
+				m_dsCacheDirty = true;
 				m_samplerCache.invalidate();
 				m_samplerBorderColorCache.invalidate();
 			}
@@ -4770,6 +4783,14 @@ VK_IMPORT_DEVICE
 
 			VkImageView view;
 			VK_CHECK(texture.createView(firstLayer, numLayers, firstMip, numMips, _type, aspectMask, false, &view, format, _msaa) );
+
+			if (m_imageViewCache.getCount() >= kImageViewCacheSize)
+			{
+				// The LRU evicts (releases) a view a cached descriptor set may
+				// hold: drop those sets before the next frame.
+				m_dsCacheDirty = true;
+			}
+
 			m_imageViewCache.add(hashKey, view, _handle.idx);
 
 			return view;
@@ -5517,9 +5538,11 @@ VK_IMPORT_DEVICE
 			return descriptorSet;
 		}
 
-		VkDescriptorSet getDescriptorSet(const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4], RecordWorkerVK* _worker = NULL, const RecordRunVK* _run = NULL, RecordChunkVK* _chunk = NULL)
+		VkDescriptorSet getDescriptorSet(const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4], RecordWorkerVK* _worker = NULL, const RecordRunVK* _run = NULL, RecordChunkVK* _chunk = NULL, bool _cached = false)
 		{
-			VkDescriptorSet descriptorSet = NULL == _worker
+			VkDescriptorSet descriptorSet = _cached
+				? allocCachedDescriptorSet(_program.m_descriptorSetLayout)
+				: NULL == _worker
 				? allocDescriptorSet(_program.m_descriptorSetLayout)
 				: recordAllocDescriptorSet(*_worker, _program.m_descriptorSetLayout)
 				;
@@ -6254,6 +6277,217 @@ VK_IMPORT_DEVICE
 			return layout;
 		}
 
+		// OpenSLRR: draw descriptor sets are cached across frames, keyed by what
+		// they hold: the program, the uniform buffer and block sizes, each used
+		// binding and the layout its image is sampled in. bgfx keyed them by the
+		// draw's bind index, new for every draw, and wrote one set per draw every
+		// frame. Building the key transitions the sampled textures as
+		// getDescriptorSet does, so a reused set finds them in that layout.
+		struct DescriptorKeyVK
+		{
+			void reset()
+			{
+				m_size = 0;
+			}
+
+			void add(const void* _data, uint32_t _size)
+			{
+				BX_ASSERT(m_size + _size <= sizeof(m_data), "Descriptor key overflow.");
+				bx::memCopy(&m_data[m_size], _data, _size);
+				m_size += _size;
+			}
+
+			template<typename Ty>
+			void add(const Ty& _value)
+			{
+				add(&_value, sizeof(Ty) );
+			}
+
+			bool equals(const DescriptorKeyVK& _other) const
+			{
+				return m_size == _other.m_size
+					&& 0 == bx::memCmp(m_data, _other.m_data, m_size)
+					;
+			}
+
+			void copyFrom(const DescriptorKeyVK& _other)
+			{
+				m_size = _other.m_size;
+				bx::memCopy(m_data, _other.m_data, m_size);
+			}
+
+			uint32_t hash() const
+			{
+				return bx::hash<bx::HashMurmur2A>(m_data, m_size);
+			}
+
+			uint8_t  m_data[64 + BGFX_CONFIG_MAX_TEXTURE_SAMPLERS*(sizeof(Binding) + 8)];
+			uint32_t m_size;
+		};
+
+		uint32_t buildDescriptorKey(DescriptorKeyVK& _key, const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, uint32_t _vsSize, uint32_t _fsSize, VkImageLayout _readOnlyDepthLayout, RecordWorkerVK* _worker = NULL, const RecordRunVK* _run = NULL, RecordChunkVK* _chunk = NULL)
+		{
+			_key.reset();
+
+			const void* program = &_program;
+			_key.add(program);
+			_key.add(_uniformBuffer);
+			_key.add(_vsSize);
+			_key.add(_fsSize);
+			_key.add(_readOnlyDepthLayout);
+
+			for (uint32_t stage = 0; stage < BGFX_CONFIG_MAX_TEXTURE_SAMPLERS; ++stage)
+			{
+				const Binding& bind = _renderBind.m_bind[stage];
+
+				if (kInvalidHandle != bind.m_idx
+				&&  isValid(_program.m_bindInfo[stage].uniformHandle) )
+				{
+					_key.add(stage);
+					_key.add(&bind, sizeof(Binding) );
+
+					if (Binding::Image   == bind.m_type
+					||  Binding::Texture == bind.m_type)
+					{
+						_key.add(descriptorImageLayout(m_textures[bind.m_idx], bind.m_idx, _worker, _run, _chunk) );
+					}
+				}
+			}
+
+			return _key.hash();
+		}
+
+		// Returns the cached set for _key, or creates it. Thread safe: workers and
+		// the render thread share the cache; it is flushed only between frames.
+		VkDescriptorSet cachedDescriptorSet(const DescriptorKeyVK& _key, uint32_t _hash, const ProgramVK& _program, const RenderBind& _renderBind, VkBuffer _uniformBuffer, const float _palette[][4], bool& _created, RecordWorkerVK* _worker = NULL, const RecordRunVK* _run = NULL, RecordChunkVK* _chunk = NULL)
+		{
+			{
+				bx::MutexScope lock(m_dsCacheMutex);
+
+				DescriptorCacheMap::const_iterator it = m_dsCacheMap.find(_hash);
+				for (uint32_t idx = it == m_dsCacheMap.end() ? UINT32_MAX : it->second; UINT32_MAX != idx; idx = m_dsCacheEntries[idx].next)
+				{
+					const DescriptorCacheEntryVK& entry = m_dsCacheEntries[idx];
+
+					if (entry.keySize == _key.m_size
+					&&  0 == bx::memCmp(&m_dsCacheKeys[entry.keyOffset], _key.m_data, _key.m_size) )
+					{
+						_created = false;
+						return entry.set;
+					}
+				}
+			}
+
+			const VkDescriptorSet set = getDescriptorSet(_program, _renderBind, _uniformBuffer, _palette, _worker, _run, _chunk, true);
+
+			bx::MutexScope lock(m_dsCacheMutex);
+
+			DescriptorCacheEntryVK entry;
+			entry.keyOffset = uint32_t(m_dsCacheKeys.size() );
+			entry.keySize   = _key.m_size;
+			entry.set       = set;
+			entry.next      = UINT32_MAX;
+
+			m_dsCacheKeys.insert(m_dsCacheKeys.end(), _key.m_data, _key.m_data + _key.m_size);
+
+			const uint32_t idx = uint32_t(m_dsCacheEntries.size() );
+			DescriptorCacheMap::iterator it = m_dsCacheMap.find(_hash);
+			if (it == m_dsCacheMap.end() )
+			{
+				m_dsCacheMap.insert(stl::make_pair(_hash, idx) );
+			}
+			else
+			{
+				entry.next = it->second;
+				it->second = idx;
+			}
+
+			m_dsCacheEntries.push_back(entry);
+
+			_created = true;
+			return set;
+		}
+
+		// From any recording thread, outside m_dsCacheMutex.
+		VkDescriptorSet allocCachedDescriptorSet(const VkDescriptorSetLayout& _layout)
+		{
+			bx::MutexScope lock(m_dsCachePoolMutex);
+
+			VkDescriptorSetAllocateInfo dsai;
+			dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			dsai.pNext              = NULL;
+			dsai.descriptorSetCount = 1;
+			dsai.pSetLayouts        = &_layout;
+
+			VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+			VkResult result = VK_ERROR_OUT_OF_POOL_MEMORY;
+
+			if (!m_dsCachePools.empty() )
+			{
+				dsai.descriptorPool = m_dsCachePools.back();
+				result = vkAllocateDescriptorSets(m_device, &dsai, &descriptorSet);
+			}
+
+			if (VK_SUCCESS != result)
+			{
+				m_dsCachePools.push_back(createDescriptorPool() );
+				dsai.descriptorPool = m_dsCachePools.back();
+				result = vkAllocateDescriptorSets(m_device, &dsai, &descriptorSet);
+			}
+
+			BX_ASSERT(VK_SUCCESS == result
+				, "vkAllocateDescriptorSets: VK error %d: %s"
+				, result
+				, getName(result)
+				);
+
+			return descriptorSet;
+		}
+
+		// Render thread, before recording a frame: drops every cached set when a
+		// resource a set may reference was destroyed, the palette (sampler border
+		// colours) changed, or the cache grew past its cap. The pools are
+		// released after the frames in flight that may still use them.
+		void descriptorCacheBeginFrame(const Frame* _render)
+		{
+			if (0 != bx::memCmp(m_dsCachePalette, _render->m_colorPalette, sizeof(m_dsCachePalette) ) )
+			{
+				bx::memCopy(m_dsCachePalette, _render->m_colorPalette, sizeof(m_dsCachePalette) );
+				m_dsCacheDirty = true;
+			}
+
+			if (m_dsCacheEntries.size() > kDescriptorCacheMaxSets)
+			{
+				m_dsCacheDirty = true;
+			}
+
+			if (m_dsCacheDirty)
+			{
+				flushDescriptorCache(true);
+			}
+		}
+
+		void flushDescriptorCache(bool _deferred)
+		{
+			for (VkDescriptorPool& pool : m_dsCachePools)
+			{
+				if (_deferred)
+				{
+					release(pool);
+				}
+				else
+				{
+					vkDestroy(pool);
+				}
+			}
+
+			m_dsCachePools.clear();
+			m_dsCacheMap.clear();
+			m_dsCacheEntries.clear();
+			m_dsCacheKeys.clear();
+			m_dsCacheDirty = false;
+		}
+
 		// Uniform storage copies. Each live uniform that a live shader reads gets
 		// a 16-byte aligned slot as large as the largest read (constant buffers
 		// of live shaders hold the handles they read).
@@ -6924,6 +7158,9 @@ VK_IMPORT_DEVICE
 			VkPipeline currentPipeline = VK_NULL_HANDLE;
 			VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
 			uint32_t currentBindHash = 0;
+			DescriptorKeyVK dsKey;
+			DescriptorKeyVK currentDsKey;
+			currentDsKey.reset();
 			ChunkedScratchBufferOffset currentSbo = {};
 			uint32_t currentNumOffsets = 0;
 
@@ -7351,47 +7588,20 @@ VK_IMPORT_DEVICE
 					const ChunkedScratchBufferOffset& sbo = currentSbo;
 					const uint32_t numOffsets = currentNumOffsets;
 
-					bx::HashMurmur2A hash;
-					hash.begin();
-					hash.add(program.m_descriptorSetLayout);
-					hash.add(program.m_msaaMask);
-					hash.add(bindIdx);
-					hash.add(sbo.buffer);
-					hash.add(vsSize);
-					hash.add(fsSize);
+					const uint32_t bindHash = buildDescriptorKey(dsKey, program, renderBind, sbo.buffer, vsSize, fsSize, run.readOnlyDepthLayout, &_worker, &run, &_chunk);
 
-					if (VK_IMAGE_LAYOUT_UNDEFINED != run.readOnlyDepthLayout)
-					{
-						hash.add(run.readOnlyDepthLayout);
-					}
-
-					const uint32_t bindHash = hash.end();
-
-					if (currentBindHash != bindHash)
+					if (currentBindHash != bindHash
+					||  !currentDsKey.equals(dsKey) )
 					{
 						currentBindHash = bindHash;
+						currentDsKey.copyFrom(dsKey);
 
-						RecordWorkerVK::DescriptorSetMap::const_iterator it = _worker.m_descriptorSetMap.find(bindHash);
-						if (it == _worker.m_descriptorSetMap.end() )
+						bool created;
+						currentDescriptorSet = cachedDescriptorSet(dsKey, bindHash, program, renderBind, sbo.buffer, _render->m_colorPalette, created, &_worker, &run, &_chunk);
+
+						if (created)
 						{
-							VkDescriptorSet descriptorSet = getDescriptorSet(
-								  program
-								, renderBind
-								, sbo.buffer
-								, _render->m_colorPalette
-								, &_worker
-								, &run
-								, &_chunk
-								);
-
-							_worker.m_descriptorSetMap.insert(stl::make_pair(bindHash, descriptorSet) );
-							currentDescriptorSet = descriptorSet;
-
 							_chunk.numDescriptorSets++;
-						}
-						else
-						{
-							currentDescriptorSet = it->second;
 						}
 					}
 
@@ -8021,6 +8231,28 @@ VK_IMPORT_DEVICE
 		typedef stl::unordered_map<uint32_t, VkDescriptorSet> DescriptorSetMap;
 		DescriptorSetMap m_descriptorSetMap;
 
+		// OpenSLRR: draw descriptor sets cached across frames (see
+		// buildDescriptorKey).
+		struct DescriptorCacheEntryVK
+		{
+			uint32_t        keyOffset;
+			uint32_t        keySize;
+			uint32_t        next;
+			VkDescriptorSet set;
+		};
+
+		static constexpr uint32_t kDescriptorCacheMaxSets = 32768;
+
+		typedef stl::unordered_map<uint32_t, uint32_t> DescriptorCacheMap;
+		DescriptorCacheMap                   m_dsCacheMap;
+		stl::vector<DescriptorCacheEntryVK>  m_dsCacheEntries;
+		stl::vector<uint8_t>                 m_dsCacheKeys;
+		stl::vector<VkDescriptorPool>        m_dsCachePools;
+		bx::Mutex                            m_dsCacheMutex;
+		bx::Mutex                            m_dsCachePoolMutex;
+		float                                m_dsCachePalette[BGFX_CONFIG_MAX_COLOR_PALETTE][4] = {};
+		bool                                 m_dsCacheDirty   = true;
+
 		VkPipelineCache  m_pipelineCache;
 
 		TimerQueryVK m_gpuTimer;
@@ -8117,7 +8349,8 @@ VK_IMPORT_DEVICE
 		StateCacheT<VkRenderPass> m_renderPassCache;
 		StateCacheT<VkSampler> m_samplerCache;
 		StateCacheT<uint32_t> m_samplerBorderColorCache;
-		StateCacheLru<VkImageView, 1024> m_imageViewCache;
+		static constexpr uint16_t kImageViewCacheSize = 1024;
+		StateCacheLru<VkImageView, kImageViewCacheSize> m_imageViewCache;
 
 		SwapChain m_mainSwapChain;
 		uint32_t  m_reset;
@@ -9027,6 +9260,7 @@ VK_DESTROY
 
 		m_numPredefined = 0;
 		m_numUniforms   = count;
+		m_uniformHandles.clear();
 		m_numTextures   = 0;
 
 		m_oldBindingModel = isShaderVerLess(magic, 11);
@@ -9210,6 +9444,7 @@ VK_DESTROY
 
 							kind = "user";
 							m_constantBuffer->writeUniformHandle(type|fragmentBit, regIndex, info->m_handle, regCount);
+							m_uniformHandles.push_back(info->m_handle.idx);
 						}
 					}
 				}
@@ -9360,6 +9595,7 @@ VK_DESTROY
 		}
 
 		m_numPredefined = 0;
+		m_uniformHandles.clear();
 		m_hash = 0;
 
 		if (VK_NULL_HANDLE != m_module)
@@ -14764,11 +15000,11 @@ VK_DESTROY
 		{
 			const UniformCacheItem& uci = _ucs.advance();
 
-			bx::memCopy(m_uniforms[uci.m_handle], &_ucs.m_frame->m_uniformCacheFrame.m_data[uci.m_offset], uci.m_size);
+			updateUniform(uci.m_handle, &_ucs.m_frame->m_uniformCacheFrame.m_data[uci.m_offset], uci.m_size);
 		}
 	}
 
-	void RendererContextVK::submit(Frame* _render, const ClearQuad& /*_clearQuad*/, const MipGen& /*_mipGen*/, TextVideoMemBlitter& _textVideoMemBlitter)
+void RendererContextVK::submit(Frame* _render, const ClearQuad& /*_clearQuad*/, const MipGen& /*_mipGen*/, TextVideoMemBlitter& _textVideoMemBlitter)
 	{
 		m_indexBuffers.freeUnused();
 		m_vertexBuffers.freeUnused();
@@ -14837,11 +15073,21 @@ VK_DESTROY
 		VkPipeline currentPipeline = VK_NULL_HANDLE;
 		VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
 		uint32_t currentBindHash = 0;
+		DescriptorKeyVK dsKey;
+		DescriptorKeyVK currentDsKey;
+		currentDsKey.reset();
 		// OpenSLRR (#719): constants of the last draw, bound again when a draw
 		// changes only its bindings (same program, no uniform update), instead
 		// of an uninitialized buffer and no dynamic offsets.
 		ChunkedScratchBufferOffset currentSbo = {};
 		uint32_t currentNumOffsets = 0;
+		// OpenSLRR: fragment constant block of the last draw that wrote one.
+		// A draw of the same program whose fragment uniforms did not change
+		// since then points at that block instead of writing a copy.
+		uint16_t fsLastProgram = kInvalidHandle;
+		uint32_t fsLastSerial  = 0;
+		VkBuffer fsLastBuffer  = VK_NULL_HANDLE;
+		uint32_t fsLastOffset  = 0;
 		uint32_t descriptorSetCount = 0;
 
 		struct PipelineState
@@ -14925,6 +15171,7 @@ VK_DESTROY
 
 		m_occlusionQuery.flush(_render);
 
+		descriptorCacheBeginFrame(_render);
 		recordBeginFrame();
 
 		const bool recParallel = true
@@ -15676,6 +15923,7 @@ VK_DESTROY
 					}
 
 					bool constantsChanged = false;
+					bool fsReuse = false;
 					if (draw.m_uniformBegin < draw.m_uniformEnd
 					||  currentProgram.idx != key.m_program.idx
 					||  BGFX_STATE_ALPHA_REF_MASK & changedFlags)
@@ -15691,10 +15939,27 @@ VK_DESTROY
 
 						if (NULL != program.m_fsh)
 						{
-							UniformBuffer* fcb = program.m_fsh->m_constantBuffer;
-							if (NULL != fcb)
+							const ShaderVK& fsh = *program.m_fsh;
+
+							// m_fsScratch still holds this program's block when
+							// it was the last one committed, so nothing to do
+							// when none of its uniforms changed since.
+							fsReuse = fsLastProgram == currentProgram.idx
+								&& 0 == fsh.m_numPredefined
+								&& 0 < program.m_vsh->m_size
+								;
+
+							for (uint32_t ii = 0, num = uint32_t(fsh.m_uniformHandles.size() ); fsReuse && ii < num; ++ii)
+							{
+								fsReuse = m_uniformVersion[fsh.m_uniformHandles[ii] ] <= fsLastSerial;
+							}
+
+							UniformBuffer* fcb = fsh.m_constantBuffer;
+							if (NULL != fcb
+							&&  !fsReuse)
 							{
 								commit(*fcb);
+								fsLastProgram = kInvalidHandle;
 							}
 						}
 
@@ -15724,7 +15989,40 @@ VK_DESTROY
 
 							if (0 < vsSize || 0 < fsSize)
 							{
-								uniformScratchBuffer.write(currentSbo, m_vsScratch, vsSize, m_fsScratch, fsSize);
+								if (fsReuse
+								&&  0 < fsSize)
+								{
+									uniformScratchBuffer.write(currentSbo, m_vsScratch, vsSize);
+
+									if (currentSbo.buffer == fsLastBuffer)
+									{
+										currentSbo.offsets[1] = fsLastOffset;
+										fsLastSerial = m_uniformSerial;
+									}
+									else
+									{
+										// A new chunk: the old block is in another buffer.
+										fsReuse = false;
+									}
+								}
+								else
+								{
+									fsReuse = false;
+								}
+
+								if (!fsReuse)
+								{
+									uniformScratchBuffer.write(currentSbo, m_vsScratch, vsSize, m_fsScratch, fsSize);
+
+									if (0 < fsSize)
+									{
+										fsLastProgram = currentProgram.idx;
+										fsLastBuffer  = currentSbo.buffer;
+										fsLastOffset  = currentSbo.offsets[1];
+										fsLastSerial  = m_uniformSerial;
+									}
+								}
+
 								currentNumOffsets = (0 < vsSize) + (0 < fsSize);
 							}
 						}
@@ -15732,44 +16030,20 @@ VK_DESTROY
 						const ChunkedScratchBufferOffset& sbo = currentSbo;
 						const uint32_t numOffsets = currentNumOffsets;
 
-						bx::HashMurmur2A hash;
-						hash.begin();
-						hash.add(program.m_descriptorSetLayout);
-						hash.add(program.m_msaaMask);
-						hash.add(bindIdx);
-						hash.add(sbo.buffer);
-						hash.add(vsSize);
-						hash.add(fsSize);
+						const uint32_t bindHash = buildDescriptorKey(dsKey, program, renderBind, sbo.buffer, vsSize, fsSize, m_readOnlyDepthLayout);
 
-						if (VK_IMAGE_LAYOUT_UNDEFINED != m_readOnlyDepthLayout)
-						{
-							hash.add(m_readOnlyDepthLayout);
-						}
-
-						const uint32_t bindHash = hash.end();
-
-						if (currentBindHash != bindHash)
+						if (currentBindHash != bindHash
+						||  !currentDsKey.equals(dsKey) )
 						{
 							currentBindHash = bindHash;
+							currentDsKey.copyFrom(dsKey);
 
-							DescriptorSetMap::const_iterator it = m_descriptorSetMap.find(bindHash);
-							if (it == m_descriptorSetMap.end() )
+							bool created;
+							currentDescriptorSet = cachedDescriptorSet(dsKey, bindHash, program, renderBind, sbo.buffer, _render->m_colorPalette, created);
+
+							if (created)
 							{
-								VkDescriptorSet descriptorSet = getDescriptorSet(
-									  program
-									, renderBind
-									, sbo.buffer
-									, _render->m_colorPalette
-									);
-
-								m_descriptorSetMap.insert(stl::make_pair(bindHash, descriptorSet) );
-								currentDescriptorSet = descriptorSet;
-
 								descriptorSetCount++;
-							}
-							else
-							{
-								currentDescriptorSet = it->second;
 							}
 						}
 

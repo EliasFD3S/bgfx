@@ -6019,6 +6019,7 @@ namespace bgfx
 			void* data = bx::alloc(g_allocator, size);
 			bx::memSet(data, 0, size);
 			m_uniforms[_handle.idx] = data;
+			m_uniformVersion[_handle.idx] = ++m_uniformSerial;
 			m_uniformReg.add(_handle, _name);
 		}
 
@@ -6031,11 +6032,19 @@ namespace bgfx
 
 		void updateUniform(uint16_t _loc, const void* _data, uint32_t _size)
 		{
-			bx::memCopy(m_uniforms[_loc], _data, _size);
+			// Count real changes only, so a backend can keep a constant block
+			// whose uniforms were set again to the same values.
+			if (0 != bx::memCmp(m_uniforms[_loc], _data, _size) )
+			{
+				bx::memCopy(m_uniforms[_loc], _data, _size);
+				m_uniformVersion[_loc] = ++m_uniformSerial;
+			}
 		}
 
 		UniformRegistry m_uniformReg;
 		void* m_uniforms[BGFX_CONFIG_MAX_UNIFORMS];
+		uint32_t m_uniformVersion[BGFX_CONFIG_MAX_UNIFORMS] = {};
+		uint32_t m_uniformSerial = 0;
 	};
 
 	inline RendererContextI::~RendererContextI()

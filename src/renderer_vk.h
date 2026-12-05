@@ -634,6 +634,9 @@ VK_DESTROY_FUNC(DescriptorSet);
 		VkDescriptorSetLayoutBinding m_bindings[2 * BGFX_CONFIG_MAX_TEXTURE_SAMPLERS + 1];
 
 		bool m_oldBindingModel;
+
+		// Uniform handles read by m_constantBuffer, to test whether any changed.
+		stl::vector<uint16_t> m_uniformHandles;
 	};
 
 	struct ProgramVK
