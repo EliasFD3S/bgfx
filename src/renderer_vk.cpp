@@ -4059,7 +4059,9 @@ VK_IMPORT_DEVICE
 			}
 		}
 
-		void setBlendState(VkPipelineColorBlendStateCreateInfo& _desc, uint64_t _state, uint32_t _rgba = 0)
+		// _fbh is the frame buffer the pipeline renders to: a recording worker
+		// creates pipelines for its run's frame buffer, not for m_fbh (#719).
+		void setBlendState(VkPipelineColorBlendStateCreateInfo& _desc, FrameBufferHandle _fbh, uint64_t _state, uint32_t _rgba = 0)
 		{
 			VkPipelineColorBlendAttachmentState* bas = const_cast<VkPipelineColorBlendAttachmentState*>(_desc.pAttachments);
 
@@ -4094,7 +4096,7 @@ VK_IMPORT_DEVICE
 				bas->colorWriteMask = writeMask;
 			}
 
-			const FrameBufferVK& frameBuffer = getFrameBuffer(m_fbh);
+			const FrameBufferVK& frameBuffer = getFrameBuffer(_fbh);
 
 			const uint32_t numAttachments = NULL == frameBuffer.m_nwh
 				? frameBuffer.m_num
@@ -5152,7 +5154,7 @@ VK_IMPORT_DEVICE
 			VkPipelineColorBlendAttachmentState blendAttachmentState[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
 			VkPipelineColorBlendStateCreateInfo colorBlendState;
 			colorBlendState.pAttachments = blendAttachmentState;
-			setBlendState(colorBlendState, _state, _rgba);
+			setBlendState(colorBlendState, _fbh, _state, _rgba);
 
 			VkPipelineInputAssemblyStateCreateInfo inputAssemblyState;
 			inputAssemblyState.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
