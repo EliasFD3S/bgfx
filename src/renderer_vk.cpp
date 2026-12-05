@@ -393,6 +393,7 @@ VK_IMPORT_DEVICE
 			EXT_debug_utils,
 			EXT_line_rasterization,
 			EXT_memory_budget,
+			EXT_robustness2,
 			EXT_shader_viewport_index_layer,
 			EXT_surface_maintenance1,
 			EXT_swapchain_colorspace,
@@ -448,6 +449,7 @@ VK_IMPORT_DEVICE
 		{ "VK_EXT_debug_utils",                     1, false, false, BGFX_CONFIG_DEBUG_OBJECT_NAME || BGFX_CONFIG_DEBUG_ANNOTATION, Layer::Count },
 		{ "VK_EXT_line_rasterization",              1, false, false, true,                                                          Layer::Count },
 		{ "VK_EXT_memory_budget",                   1, false, false, true,                                                          Layer::Count },
+		{ "VK_EXT_robustness2",                     1, false, false, true,                                                          Layer::Count },
 		{ "VK_EXT_shader_viewport_index_layer",     1, false, false, true,                                                          Layer::Count },
 		{ "VK_EXT_surface_maintenance1",            1, false, false, true,                                                          Layer::Count },
 		{ "VK_EXT_swapchain_colorspace",            1, false, false, true,                                                          Layer::Count },
@@ -1546,6 +1548,7 @@ VK_IMPORT_DEVICE
 
 			VkPhysicalDeviceLineRasterizationFeaturesEXT lineRasterizationFeatures = {};
 			VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorderColorFeatures = {};
+			VkPhysicalDeviceRobustness2FeaturesEXT robustness2Features = {};
 			VkPhysicalDeviceFragmentShadingRateFeaturesKHR fragmentShadingRate = {};
 			VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapchainMaintenance1Features = {};
 			VkPhysicalDeviceShaderFloat16Int8Features shaderFloat16Int8Features = {};
@@ -1567,6 +1570,7 @@ VK_IMPORT_DEVICE
 			m_videoDecodeQueue = VK_NULL_HANDLE;
 
 			m_lowLatencySupported      = false;
+			m_nullDescriptor           = false;
 			m_dxgiPresentSupported     = false;
 			m_lowLatencyMode           = getLatencyMode(_init.reset);
 			m_lowLatencySwapChain      = VK_NULL_HANDLE;
@@ -2051,6 +2055,14 @@ VK_IMPORT_INSTANCE
 						customBorderColorFeatures.pNext = NULL;
 					}
 
+					if (s_extension[Extension::EXT_robustness2].m_supported)
+					{
+						next->pNext = (VkBaseOutStructure*)&robustness2Features;
+						next = (VkBaseOutStructure*)&robustness2Features;
+						robustness2Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+						robustness2Features.pNext = NULL;
+					}
+
 					if (s_extension[Extension::EXT_swapchain_maintenance1].m_supported)
 					{
 						next->pNext = (VkBaseOutStructure*)&swapchainMaintenance1Features;
@@ -2090,6 +2102,15 @@ VK_IMPORT_INSTANCE
 
 					vkGetPhysicalDeviceFeatures2KHR(m_physicalDevice, &deviceFeatures2);
 					supportedFeatures = deviceFeatures2.features;
+
+					// OpenSLRR: only nullDescriptor is enabled from VK_EXT_robustness2.
+					// getDescriptorSet writes a null descriptor for a sampler, storage
+					// image or storage buffer the shader declares but the draw leaves
+					// unbound, so it reads zero as on D3D11 instead of an unwritten
+					// descriptor. The robust access features cost performance and stay off.
+					robustness2Features.robustBufferAccess2 = VK_FALSE;
+					robustness2Features.robustImageAccess2  = VK_FALSE;
+					m_nullDescriptor = !!robustness2Features.nullDescriptor;
 
 					if (vulkan12FeaturesChained)
 					{
@@ -5562,7 +5583,67 @@ VK_IMPORT_DEVICE
 				const Binding& bind = _renderBind.m_bind[stage];
 				const BindInfo& bindInfo = _program.m_bindInfo[stage];
 
-				if (kInvalidHandle != bind.m_idx
+				if (kInvalidHandle == bind.m_idx
+				&&  isValid(bindInfo.uniformHandle)
+				&&  m_nullDescriptor)
+				{
+					// OpenSLRR: the shader declares this binding but the draw binds
+					// nothing to it. Leaving it unwritten is undefined behaviour
+					// (VUID-vkCmdDraw-None-08114) and reads whatever the recycled set
+					// held; a null descriptor reads zero, as D3D11 does for an unbound
+					// slot. A sampler descriptor cannot be null: a default one goes there.
+					wds[wdsCount].sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+					wds[wdsCount].pNext            = NULL;
+					wds[wdsCount].dstSet           = descriptorSet;
+					wds[wdsCount].dstBinding       = bindInfo.binding;
+					wds[wdsCount].dstArrayElement  = 0;
+					wds[wdsCount].descriptorCount  = 1;
+					wds[wdsCount].pImageInfo       = NULL;
+					wds[wdsCount].pBufferInfo      = NULL;
+					wds[wdsCount].pTexelBufferView = NULL;
+
+					switch (bindInfo.type)
+					{
+					case BindType::Buffer:
+						bufferInfo[bufferCount].buffer = VK_NULL_HANDLE;
+						bufferInfo[bufferCount].offset = 0;
+						bufferInfo[bufferCount].range  = VK_WHOLE_SIZE;
+						wds[wdsCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+						wds[wdsCount].pBufferInfo    = &bufferInfo[bufferCount];
+						++bufferCount;
+						++wdsCount;
+						break;
+
+					case BindType::Image:
+						imageInfo[imageCount].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+						imageInfo[imageCount].sampler     = VK_NULL_HANDLE;
+						imageInfo[imageCount].imageView   = VK_NULL_HANDLE;
+						wds[wdsCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+						wds[wdsCount].pImageInfo     = &imageInfo[imageCount];
+						++imageCount;
+						++wdsCount;
+						break;
+
+					case BindType::Sampler:
+						imageInfo[imageCount].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+						imageInfo[imageCount].sampler     = getSampler(0, VK_FORMAT_R8G8B8A8_UNORM, _palette);
+						imageInfo[imageCount].imageView   = VK_NULL_HANDLE;
+						wds[wdsCount].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+						wds[wdsCount].pImageInfo     = &imageInfo[imageCount];
+						++wdsCount;
+
+						wds[wdsCount] = wds[wdsCount - 1];
+						wds[wdsCount].dstBinding     = bindInfo.samplerBinding;
+						wds[wdsCount].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+						++wdsCount;
+						++imageCount;
+						break;
+
+					default:
+						break;
+					}
+				}
+				else if (kInvalidHandle != bind.m_idx
 				&&  isValid(bindInfo.uniformHandle) )
 				{
 					switch (bind.m_type)
@@ -8364,6 +8445,7 @@ VK_IMPORT_DEVICE
 		bool m_variableRateShadingSupported;
 
 		bool              m_lowLatencySupported;
+		bool              m_nullDescriptor;
 		LatencyMode::Enum m_lowLatencyMode;
 
 		// Present through DXGI (#729): Windows, external memory and semaphore
