@@ -254,8 +254,21 @@
 			VK_IMPORT_DEVICE_FUNC(true, vkUpdateVideoSessionParametersKHR);           \
 			/* VK_KHR_video_decode_queue */                                           \
 			VK_IMPORT_DEVICE_FUNC(true, vkCmdDecodeVideoKHR);                         \
+			VK_IMPORT_DEVICE_PLATFORM
 
-#define VK_DESTROY                                \
+#if BX_PLATFORM_WINDOWS
+// DXGI presentation (OpenSLRR #729): images and fences shared with Direct3D 11.
+#	define VK_IMPORT_DEVICE_PLATFORM                                              \
+			/* VK_KHR_external_memory_win32 */                                    \
+			VK_IMPORT_DEVICE_FUNC(true, vkGetMemoryWin32HandlePropertiesKHR);     \
+			/* VK_KHR_external_semaphore_win32 */                                 \
+			VK_IMPORT_DEVICE_FUNC(true, vkImportSemaphoreWin32HandleKHR);         \
+
+#else
+#	define VK_IMPORT_DEVICE_PLATFORM
+#endif // BX_PLATFORM_WINDOWS
+
+#define VK_DESTROY                               \
 			VK_DESTROY_FUNC(Buffer);              \
 			VK_DESTROY_FUNC(CommandPool);         \
 			VK_DESTROY_FUNC(DescriptorPool);      \
@@ -822,12 +835,18 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 	constexpr uint32_t kMaxBackBuffers = bx::max(BGFX_CONFIG_MAX_BACK_BUFFERS, 10);
 
+	// Presents through a DXGI flip-model swap chain (OpenSLRR #729), defined in
+	// renderer_vk.cpp on Windows.
+	struct DxgiPresenterVK;
+
 	struct SwapChainVK
 	{
 		SwapChainVK()
 			: m_nwh(NULL)
 			, m_vsync(false)
+			, m_surface(VK_NULL_HANDLE)
 			, m_swapChain(VK_NULL_HANDLE)
+			, m_numSwapChainImages(0)
 			, m_lastImageRenderedSemaphore(VK_NULL_HANDLE)
 			, m_lastImageAcquiredSemaphore(VK_NULL_HANDLE)
 			, m_needPresent(false)
@@ -835,6 +854,9 @@ VK_DESTROY_FUNC(DescriptorSet);
 			, m_depthStencilFormat(VK_FORMAT_UNDEFINED)
 			, m_depthStencilAspect(0)
 			, m_backBufferColorMsaaImageView(VK_NULL_HANDLE)
+			, m_dxgi(NULL)
+			, m_dxgiRenderValue(0)
+			, m_dxgiRenderSubmitted(false)
 		{
 		}
 
@@ -864,7 +886,15 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		bool hasDepthStencil() const { return VK_NULL_HANDLE != m_backBufferDepthStencilImageView; }
 
+		// A Vulkan swap chain or a DXGI presenter is in place.
+		bool hasSwapChain() const { return VK_NULL_HANDLE != m_swapChain || NULL != m_dxgi; }
+
 		bool isLowLatency() const;
+
+		VkResult createDxgiSwapChain();
+		void releaseDxgiSwapChain();
+		bool acquireDxgi(VkCommandBuffer _commandBuffer);
+		void presentDxgi();
 
 		VkQueue m_queue;
 		VkSwapchainCreateInfoKHR m_sci;
@@ -912,6 +942,18 @@ VK_DESTROY_FUNC(DescriptorSet);
 
 		bool m_supportsReadback;
 		bool m_supportsManualResolve;
+
+		// DXGI presentation (#729). The back buffer images are imported from
+		// Direct3D 11 textures; Vulkan signals m_dxgiRenderSemaphore after
+		// rendering one, Direct3D 11 copies it into the DXGI back buffer and
+		// signals m_dxgiCopySemaphore, which the next use of the image waits for.
+		DxgiPresenterVK* m_dxgi;
+		VkDeviceMemory m_dxgiImageMemory[kMaxBackBuffers];
+		VkSemaphore    m_dxgiRenderSemaphore;
+		VkSemaphore    m_dxgiCopySemaphore;
+		uint64_t       m_dxgiRenderValue;
+		uint64_t       m_dxgiCopyValue[kMaxBackBuffers];
+		bool           m_dxgiRenderSubmitted;
 	};
 
 	struct FrameBufferVK
@@ -985,7 +1027,7 @@ VK_DESTROY_FUNC(DescriptorSet);
 		void shutdown();
 
 		VkResult alloc(VkCommandBuffer* _outCommandBuffer);
-		void addWaitSemaphore(VkSemaphore _semaphore, VkPipelineStageFlags _waitStage);
+		void addWaitSemaphore(VkSemaphore _semaphore, VkPipelineStageFlags _waitStage, uint64_t _timelineValue = 0);
 		void addSwapChain(SwapChainVK& _swapChain);
 		void kick(bool _wait = false);
 		void finish(bool _finishAll = false);
@@ -1024,6 +1066,12 @@ VK_DESTROY_FUNC(DescriptorSet);
 		VkPipelineStageFlags m_waitSemaphoreStages[BGFX_CONFIG_MAX_FRAME_BUFFERS];
 		uint32_t             m_numSignalSemaphores;
 		VkSemaphore          m_signalSemaphores[BGFX_CONFIG_MAX_FRAME_BUFFERS];
+
+		// Timeline values of the semaphores above (0 for binary ones), sent with
+		// VkTimelineSemaphoreSubmitInfo when one is a timeline (DXGI present, #729).
+		uint64_t             m_waitSemaphoreValues[BGFX_CONFIG_MAX_FRAME_BUFFERS];
+		uint64_t             m_signalSemaphoreValues[BGFX_CONFIG_MAX_FRAME_BUFFERS];
+		bool                 m_timelineSubmit;
 
 		struct Resource
 		{

@@ -9,6 +9,11 @@
 #	include <bx/pixelformat.h>
 #	include "renderer_vk.h"
 #	include "video_vk.h"
+#	if BX_PLATFORM_WINDOWS
+#		include <d3d11_4.h>
+#		include <dxgi1_6.h>
+#		include <stdio.h>
+#	endif // BX_PLATFORM_WINDOWS
 
 #if BX_PLATFORM_OSX
 #	import <Cocoa/Cocoa.h>
@@ -414,6 +419,8 @@ VK_IMPORT_DEVICE
 			KHR_xcb_surface,
 #	elif BX_PLATFORM_WINDOWS
 			KHR_win32_surface,
+			KHR_external_memory_win32,
+			KHR_external_semaphore_win32,
 #	elif BX_PLATFORM_OSX
 			MVK_macos_surface,
 #	elif BX_PLATFORM_NX
@@ -466,6 +473,8 @@ VK_IMPORT_DEVICE
 		{ VK_KHR_XCB_SURFACE_EXTENSION_NAME,        1, false, false, true,                                                          Layer::Count },
 #	elif BX_PLATFORM_WINDOWS
 		{ VK_KHR_WIN32_SURFACE_EXTENSION_NAME,      1, false, false, true,                                                          Layer::Count },
+		{ "VK_KHR_external_memory_win32",           1, false, false, true,                                                          Layer::Count },
+		{ "VK_KHR_external_semaphore_win32",        1, false, false, true,                                                          Layer::Count },
 #	elif BX_PLATFORM_OSX
 		{ VK_MVK_MACOS_SURFACE_EXTENSION_NAME,      1, false, false, true,                                                          Layer::Count },
 #	elif BX_PLATFORM_NX
@@ -1558,6 +1567,7 @@ VK_IMPORT_DEVICE
 			m_videoDecodeQueue = VK_NULL_HANDLE;
 
 			m_lowLatencySupported      = false;
+			m_dxgiPresentSupported     = false;
 			m_lowLatencyMode           = getLatencyMode(_init.reset);
 			m_lowLatencySwapChain      = VK_NULL_HANDLE;
 			m_lowLatencySemaphore      = VK_NULL_HANDLE;
@@ -2188,6 +2198,62 @@ VK_IMPORT_INSTANCE
 
 					s_extension[Extension::KHR_present_id ].m_supported = lowLatencySupported;
 					s_extension[Extension::NV_low_latency2].m_supported = lowLatencySupported;
+
+#if BX_PLATFORM_WINDOWS
+					// DXGI present (#729) needs timeline semaphores to import the
+					// Direct3D 11 fences; low latency may have enabled them already.
+					bool dxgiPresent = true
+						&& s_extension[Extension::KHR_external_memory_win32   ].m_supported
+						&& s_extension[Extension::KHR_external_semaphore_win32].m_supported
+						&& VK_API_VERSION_1_2 <= m_instanceApiVersion
+						&& VK_API_VERSION_1_2 <= m_deviceProperties.apiVersion
+						&& NULL != vkGetPhysicalDeviceFeatures2KHR
+						;
+
+					{
+						char env[16];
+						uint32_t envSize = sizeof(env);
+
+						if (bx::getEnv(env, &envSize, "BGFX_VK_PRESENT")
+						&&  0 == bx::strCmpI(bx::StringView(env, int32_t(envSize) ), "native") )
+						{
+							dxgiPresent = false;
+						}
+					}
+
+					if (dxgiPresent
+					&&  !lowLatencySupported)
+					{
+						VkPhysicalDeviceTimelineSemaphoreFeatures timelineFeatures = {};
+						timelineFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+
+						VkPhysicalDeviceFeatures2KHR deviceFeatures2;
+						deviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR;
+						deviceFeatures2.pNext = &timelineFeatures;
+						vkGetPhysicalDeviceFeatures2KHR(m_physicalDevice, &deviceFeatures2);
+
+						dxgiPresent = !!timelineFeatures.timelineSemaphore;
+
+						if (dxgiPresent)
+						{
+							if (vulkan12FeaturesChained)
+							{
+								vulkan12Features.timelineSemaphore = VK_TRUE;
+							}
+							else
+							{
+								timelineSemaphoreFeatures.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+								timelineSemaphoreFeatures.pNext             = const_cast<void*>(nextFeatures);
+								timelineSemaphoreFeatures.timelineSemaphore = VK_TRUE;
+								nextFeatures = &timelineSemaphoreFeatures;
+							}
+						}
+					}
+
+					m_dxgiPresentSupported = dxgiPresent;
+					s_extension[Extension::KHR_external_memory_win32   ].m_supported = dxgiPresent;
+					s_extension[Extension::KHR_external_semaphore_win32].m_supported = dxgiPresent;
+#endif // BX_PLATFORM_WINDOWS
 				}
 
 				m_deviceFeatures =
@@ -2621,6 +2687,14 @@ VK_IMPORT_DEVICE
 			vkGetDeviceQueue(m_device, m_globalQueueFamily, 0, &m_globalQueue);
 			vkGetDeviceQueue(m_device, m_videoDecodeQueueFamily, 0, &m_videoDecodeQueue);
 
+#if BX_PLATFORM_WINDOWS
+			m_dxgiPresentSupported = true
+				&& m_dxgiPresentSupported
+				&& NULL != vkImportSemaphoreWin32HandleKHR
+				&& NULL != vkGetMemoryWin32HandlePropertiesKHR
+				;
+#endif // BX_PLATFORM_WINDOWS
+
 			m_lowLatencySupported = true
 				&& s_extension[Extension::NV_low_latency2].m_supported
 				&& NULL != vkSetLatencySleepModeNV
@@ -2723,8 +2797,21 @@ VK_IMPORT_DEVICE
 					{
 						VkSurfaceKHR surface = m_backBuffer.m_swapChain.m_surface;
 
-						uint32_t numSurfaceFormats;
-						result = vkGetPhysicalDeviceSurfaceFormatsKHR(m_physicalDevice, surface, &numSurfaceFormats, NULL);
+						uint32_t numSurfaceFormats = 0;
+						result = VK_ERROR_SURFACE_LOST_KHR;
+
+						if (VK_NULL_HANDLE != surface)
+						{
+							result = vkGetPhysicalDeviceSurfaceFormatsKHR(m_physicalDevice, surface, &numSurfaceFormats, NULL);
+						}
+						else if (NULL != m_backBuffer.m_swapChain.m_dxgi)
+						{
+							// DXGI present (#729): the flip-model back buffer formats.
+							g_caps.formats[TextureFormat::RGBA8  ] |= BGFX_CAPS_FORMAT_TEXTURE_BACKBUFFER;
+							g_caps.formats[TextureFormat::BGRA8  ] |= BGFX_CAPS_FORMAT_TEXTURE_BACKBUFFER;
+							g_caps.formats[TextureFormat::RGB10A2] |= BGFX_CAPS_FORMAT_TEXTURE_BACKBUFFER;
+							g_caps.formats[TextureFormat::RGBA16F] |= BGFX_CAPS_FORMAT_TEXTURE_BACKBUFFER;
+						}
 
 						if (VK_SUCCESS == result)
 						{
@@ -8045,6 +8132,10 @@ VK_IMPORT_DEVICE
 
 		bool              m_lowLatencySupported;
 		LatencyMode::Enum m_lowLatencyMode;
+
+		// Present through DXGI (#729): Windows, external memory and semaphore
+		// handles, timeline semaphores, and no BGFX_VK_PRESENT=native.
+		bool              m_dxgiPresentSupported;
 		VkSwapchainKHR    m_lowLatencySwapChain;
 		VkSemaphore       m_lowLatencySemaphore;
 		uint64_t          m_lowLatencySemaphoreValue;
@@ -11215,6 +11306,7 @@ VK_DESTROY
 		return true
 			&& s_renderVK->m_lowLatencySupported
 			&& this == &s_renderVK->m_backBuffer.m_swapChain
+			&& NULL == m_dxgi
 			;
 	}
 
@@ -11239,6 +11331,795 @@ VK_DESTROY
 
 		bx::Mutex* m_mutex;
 	};
+
+#if BX_PLATFORM_WINDOWS
+	// OpenSLRR #729: present through a DXGI flip-model swap chain. With the
+	// Vulkan swap chain, NVIDIA's driver presents a Vulkan window outside the
+	// Windows composition path by default (no Game Bar overlay, odd window
+	// behaviour) unless the player sets "Prefer layered on DXGI swapchain".
+	// Here Vulkan renders into images shared with Direct3D 11, which copies
+	// each frame into the DXGI back buffer and presents it, on every vendor.
+	struct DxgiPresenterVK
+	{
+		void* m_d3d11Dll = NULL;
+		void* m_dxgiDll  = NULL;
+
+		IDXGIFactory2*        m_factory   = NULL;
+		ID3D11Device5*        m_device    = NULL;
+		ID3D11DeviceContext4* m_context   = NULL;
+		IDXGISwapChain1*      m_swapChain = NULL;
+
+		// Vulkan signals m_renderFence after rendering an image; Direct3D 11
+		// signals m_copyFence after copying it. One signaller each keeps both
+		// timelines increasing.
+		ID3D11Fence* m_renderFence = NULL;
+		ID3D11Fence* m_copyFence   = NULL;
+		uint64_t     m_copyValue   = 0;
+		HANDLE       m_event       = NULL;
+
+		ID3D11Texture2D* m_texture[kMaxBackBuffers] = {};
+
+		HWND m_hwnd    = NULL;
+		UINT m_flags   = 0;
+		bool m_tearing = false;
+
+		template<typename Ty>
+		static void safeRelease(Ty*& _ptr)
+		{
+			if (NULL != _ptr)
+			{
+				_ptr->Release();
+				_ptr = NULL;
+			}
+		}
+
+		bool init(HWND _hwnd, const uint8_t* _luid)
+		{
+			m_hwnd = _hwnd;
+
+			m_d3d11Dll = bx::dlopen("d3d11.dll");
+			m_dxgiDll  = bx::dlopen("dxgi.dll");
+
+			if (NULL == m_d3d11Dll
+			||  NULL == m_dxgiDll)
+			{
+				return false;
+			}
+
+			typedef HRESULT (WINAPI* PFN_CREATE_DXGI_FACTORY2)(UINT _flags, REFIID _riid, void** _factory);
+
+			PFN_D3D11_CREATE_DEVICE  d3d11CreateDevice  = (PFN_D3D11_CREATE_DEVICE )bx::dlsym(m_d3d11Dll, "D3D11CreateDevice");
+			PFN_CREATE_DXGI_FACTORY2 createDxgiFactory2 = (PFN_CREATE_DXGI_FACTORY2)bx::dlsym(m_dxgiDll,  "CreateDXGIFactory2");
+
+			if (NULL == d3d11CreateDevice
+			||  NULL == createDxgiFactory2
+			||  FAILED(createDxgiFactory2(0, __uuidof(IDXGIFactory2), (void**)&m_factory) ) )
+			{
+				return false;
+			}
+
+			// Direct3D 11 must run on the adapter Vulkan renders with.
+			IDXGIAdapter1* adapter = NULL;
+			{
+				IDXGIFactory4* factory4 = NULL;
+
+				if (FAILED(m_factory->QueryInterface(__uuidof(IDXGIFactory4), (void**)&factory4) ) )
+				{
+					return false;
+				}
+
+				LUID luid;
+				bx::memCopy(&luid, _luid, sizeof(luid) );
+				const HRESULT hr = factory4->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), (void**)&adapter);
+				factory4->Release();
+
+				if (FAILED(hr) )
+				{
+					return false;
+				}
+			}
+
+			ID3D11Device*        device  = NULL;
+			ID3D11DeviceContext* context = NULL;
+
+			const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+			HRESULT hr = d3d11CreateDevice(
+				  adapter
+				, D3D_DRIVER_TYPE_UNKNOWN
+				, NULL
+				, D3D11_CREATE_DEVICE_BGRA_SUPPORT
+				, levels
+				, BX_COUNTOF(levels)
+				, D3D11_SDK_VERSION
+				, &device
+				, NULL
+				, &context
+				);
+			adapter->Release();
+
+			if (FAILED(hr) )
+			{
+				return false;
+			}
+
+			// Shared fences and ID3D11DeviceContext4::Wait need Windows 10 1703.
+			hr = device->QueryInterface(__uuidof(ID3D11Device5), (void**)&m_device);
+
+			if (SUCCEEDED(hr) )
+			{
+				hr = context->QueryInterface(__uuidof(ID3D11DeviceContext4), (void**)&m_context);
+			}
+
+			device->Release();
+			context->Release();
+
+			if (FAILED(hr)
+			||  FAILED(m_device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence), (void**)&m_renderFence) )
+			||  FAILED(m_device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence), (void**)&m_copyFence) ) )
+			{
+				return false;
+			}
+
+			m_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+			IDXGIFactory5* factory5 = NULL;
+
+			if (SUCCEEDED(m_factory->QueryInterface(__uuidof(IDXGIFactory5), (void**)&factory5) ) )
+			{
+				BOOL allowTearing = FALSE;
+				m_tearing = SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing) ) )
+					&& allowTearing
+					;
+				factory5->Release();
+			}
+
+			m_flags = m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+
+			return NULL != m_event;
+		}
+
+		// Waits until Direct3D 11 has copied every presented image.
+		void waitIdle()
+		{
+			if (NULL == m_context)
+			{
+				return;
+			}
+
+			m_context->Flush();
+
+			if (NULL != m_copyFence
+			&&  m_copyFence->GetCompletedValue() < m_copyValue
+			&&  SUCCEEDED(m_copyFence->SetEventOnCompletion(m_copyValue, m_event) ) )
+			{
+				WaitForSingleObject(m_event, 5000);
+			}
+		}
+
+		void releaseTextures()
+		{
+			for (uint32_t ii = 0; ii < BX_COUNTOF(m_texture); ++ii)
+			{
+				safeRelease(m_texture[ii]);
+			}
+		}
+
+		void shutdown()
+		{
+			waitIdle();
+			releaseTextures();
+
+			if (NULL != m_context)
+			{
+				m_context->ClearState();
+				m_context->Flush();
+			}
+
+			safeRelease(m_swapChain);
+			safeRelease(m_renderFence);
+			safeRelease(m_copyFence);
+			safeRelease(m_context);
+			safeRelease(m_device);
+			safeRelease(m_factory);
+
+			if (NULL != m_event)
+			{
+				CloseHandle(m_event);
+				m_event = NULL;
+			}
+
+			if (NULL != m_d3d11Dll)
+			{
+				bx::dlclose(m_d3d11Dll);
+				m_d3d11Dll = NULL;
+			}
+
+			if (NULL != m_dxgiDll)
+			{
+				bx::dlclose(m_dxgiDll);
+				m_dxgiDll = NULL;
+			}
+		}
+
+		bool resize(uint32_t _width, uint32_t _height, DXGI_FORMAT _format, uint32_t _numBuffers)
+		{
+			if (NULL != m_swapChain)
+			{
+				return SUCCEEDED(m_swapChain->ResizeBuffers(_numBuffers, _width, _height, _format, m_flags) );
+			}
+
+			DXGI_SWAP_CHAIN_DESC1 scd;
+			bx::memSet(&scd, 0, sizeof(scd) );
+			scd.Width       = _width;
+			scd.Height      = _height;
+			scd.Format      = _format;
+			scd.SampleDesc  = { 1, 0 };
+			scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			scd.BufferCount = _numBuffers;
+			scd.Scaling     = DXGI_SCALING_STRETCH;
+			scd.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			scd.AlphaMode   = DXGI_ALPHA_MODE_IGNORE;
+			scd.Flags       = m_flags;
+
+			if (FAILED(m_factory->CreateSwapChainForHwnd(m_device, m_hwnd, &scd, NULL, NULL, &m_swapChain) ) )
+			{
+				return false;
+			}
+
+			// The window layer handles Alt+Enter and fullscreen.
+			m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+			return true;
+		}
+
+		// Creates the shared texture of back buffer _idx and returns an NT
+		// handle Vulkan imports (the caller closes it), or NULL.
+		HANDLE createSharedTexture(uint32_t _idx, uint32_t _width, uint32_t _height, DXGI_FORMAT _format)
+		{
+			D3D11_TEXTURE2D_DESC td;
+			td.Width          = _width;
+			td.Height         = _height;
+			td.MipLevels      = 1;
+			td.ArraySize      = 1;
+			td.Format         = _format;
+			td.SampleDesc     = { 1, 0 };
+			td.Usage          = D3D11_USAGE_DEFAULT;
+			td.BindFlags      = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+			td.CPUAccessFlags = 0;
+			td.MiscFlags      = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+			safeRelease(m_texture[_idx]);
+
+			if (FAILED(m_device->CreateTexture2D(&td, NULL, &m_texture[_idx]) ) )
+			{
+				return NULL;
+			}
+
+			IDXGIResource1* resource = NULL;
+			HANDLE handle = NULL;
+
+			if (SUCCEEDED(m_texture[_idx]->QueryInterface(__uuidof(IDXGIResource1), (void**)&resource) ) )
+			{
+				if (FAILED(resource->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &handle) ) )
+				{
+					handle = NULL;
+				}
+
+				resource->Release();
+			}
+
+			return handle;
+		}
+
+		static HANDLE shareFence(ID3D11Fence* _fence)
+		{
+			HANDLE handle = NULL;
+			return SUCCEEDED(_fence->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &handle) ) ? handle : NULL;
+		}
+
+		// Copies image _idx into the back buffer once Vulkan has signalled
+		// _renderValue, then presents. Returns the copy fence value that the
+		// image's next use must wait for, or 0 if nothing was queued.
+		uint64_t present(uint32_t _idx, uint64_t _renderValue, bool _vsync, HRESULT* _result)
+		{
+			ID3D11Texture2D* backBuffer = NULL;
+			HRESULT hr = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backBuffer);
+
+			if (FAILED(hr) )
+			{
+				*_result = hr;
+				return 0;
+			}
+
+			m_context->Wait(m_renderFence, _renderValue);
+			m_context->CopyResource(backBuffer, m_texture[_idx]);
+			m_context->Signal(m_copyFence, ++m_copyValue);
+			backBuffer->Release();
+
+			const UINT flags = !_vsync && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+			*_result = m_swapChain->Present(_vsync ? 1 : 0, flags);
+
+			return m_copyValue;
+		}
+	};
+
+	static DXGI_FORMAT toDxgiFormat(TextureFormat::Enum _format, bool _srgb)
+	{
+		switch (_format)
+		{
+		case TextureFormat::RGBA8:   return _srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+		case TextureFormat::BGRA8:   return _srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+		case TextureFormat::RGB10A2: return DXGI_FORMAT_R10G10B10A2_UNORM;
+		case TextureFormat::RGBA16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+		default:                     return DXGI_FORMAT_UNKNOWN;
+		}
+	}
+
+	static VkSemaphore importDxgiFence(ID3D11Fence* _fence)
+	{
+		const VkDevice device = s_renderVK->m_device;
+
+		VkSemaphoreTypeCreateInfo stci;
+		stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+		stci.pNext = NULL;
+		stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		stci.initialValue  = 0;
+
+		VkSemaphoreCreateInfo sci;
+		sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		sci.pNext = &stci;
+		sci.flags = 0;
+
+		::VkSemaphore semaphore = VK_NULL_HANDLE;
+
+		if (VK_SUCCESS != vkCreateSemaphore(device, &sci, s_renderVK->m_allocatorCb, &semaphore) )
+		{
+			return VK_NULL_HANDLE;
+		}
+
+		const HANDLE handle = DxgiPresenterVK::shareFence(_fence);
+
+		VkImportSemaphoreWin32HandleInfoKHR isi;
+		isi.sType      = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
+		isi.pNext      = NULL;
+		isi.semaphore  = semaphore;
+		isi.flags      = 0;
+		isi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+		isi.handle     = handle;
+		isi.name       = NULL;
+
+		const VkResult result = NULL != handle
+			? vkImportSemaphoreWin32HandleKHR(device, &isi)
+			: VK_ERROR_INVALID_EXTERNAL_HANDLE
+			;
+
+		if (NULL != handle)
+		{
+			// Importing an NT handle does not take ownership of it.
+			CloseHandle(handle);
+		}
+
+		if (VK_SUCCESS != result)
+		{
+			vkDestroySemaphore(device, semaphore, s_renderVK->m_allocatorCb);
+			return VK_NULL_HANDLE;
+		}
+
+		return semaphore;
+	}
+
+	static DxgiPresenterVK* createDxgiPresenter(void* _nwh, const SwapChain& _desc)
+	{
+		if (!s_renderVK->m_dxgiPresentSupported
+		||  NULL == _nwh
+		||  0 != (_desc.flags & BGFX_SWAP_CHAIN_HDR10)
+		||  DXGI_FORMAT_UNKNOWN == toDxgiFormat(TextureFormat::Enum(_desc.formatColor), false) )
+		{
+			return NULL;
+		}
+
+		VkPhysicalDeviceIDProperties idProperties;
+		idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+		idProperties.pNext = NULL;
+
+		VkPhysicalDeviceProperties2KHR properties2;
+		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+		properties2.pNext = &idProperties;
+		vkGetPhysicalDeviceProperties2KHR(s_renderVK->m_physicalDevice, &properties2);
+
+		if (!idProperties.deviceLUIDValid)
+		{
+			return NULL;
+		}
+
+		DxgiPresenterVK* presenter = BX_NEW(g_allocator, DxgiPresenterVK);
+
+		if (!presenter->init( (HWND)_nwh, idProperties.deviceLUID) )
+		{
+			fprintf(stderr, "[bgfx] DXGI present unavailable, using the Vulkan swap chain\n");
+			presenter->shutdown();
+			bx::deleteObject(g_allocator, presenter);
+			return NULL;
+		}
+
+		return presenter;
+	}
+
+	static void destroyDxgiPresenter(SwapChainVK& _swapChain)
+	{
+		if (NULL == _swapChain.m_dxgi)
+		{
+			return;
+		}
+
+		const VkDevice device = s_renderVK->m_device;
+		vkDeviceWaitIdle(device);
+
+		vkDestroy(_swapChain.m_dxgiRenderSemaphore);
+		vkDestroy(_swapChain.m_dxgiCopySemaphore);
+
+		_swapChain.m_dxgi->shutdown();
+		bx::deleteObject(g_allocator, _swapChain.m_dxgi);
+		_swapChain.m_dxgi = NULL;
+	}
+
+	VkResult SwapChainVK::createDxgiSwapChain()
+	{
+		BGFX_PROFILER_SCOPE("SwapChainVK::createDxgiSwapChain", kColorFrame);
+
+		const VkDevice device = s_renderVK->m_device;
+		const VkAllocationCallbacks* allocatorCb = s_renderVK->m_allocatorCb;
+
+		VkResult result = vkDeviceWaitIdle(device);
+		BX_WARN(VK_SUCCESS == result, "Create DXGI swapchain: vkDeviceWaitIdle() failed: %d: %s", result, getName(result) );
+
+		const TextureFormat::Enum format = TextureFormat::Enum(m_desc.formatColor);
+		const bool srgb = 0 != (m_desc.flags & BGFX_SWAP_CHAIN_SRGB_BACKBUFFER);
+
+		const DXGI_FORMAT backBufferFormat = toDxgiFormat(format, false);
+		const DXGI_FORMAT textureFormat    = toDxgiFormat(format, srgb);
+		const VkFormat    imageFormat      = srgb ? s_textureFormat[format].m_fmtSrgb : s_textureFormat[format].m_fmt;
+
+		if (DXGI_FORMAT_UNKNOWN == backBufferFormat
+		||  VK_FORMAT_UNDEFINED == imageFormat
+		||  0 == m_desc.width
+		||  0 == m_desc.height)
+		{
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
+
+		if (VK_NULL_HANDLE == m_dxgiRenderSemaphore)
+		{
+			m_dxgiRenderSemaphore = importDxgiFence(m_dxgi->m_renderFence);
+			m_dxgiCopySemaphore   = importDxgiFence(m_dxgi->m_copyFence);
+
+			if (VK_NULL_HANDLE == m_dxgiRenderSemaphore
+			||  VK_NULL_HANDLE == m_dxgiCopySemaphore)
+			{
+				BX_TRACE("Create DXGI swapchain error: importing the shared fences failed.");
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
+		}
+
+		const uint32_t width  = m_desc.width;
+		const uint32_t height = m_desc.height;
+		const uint32_t numBuffers = bx::clamp<uint32_t>(m_desc.numBackBuffers, 2, DXGI_MAX_SWAP_CHAIN_BUFFERS);
+		// One more image than DXGI buffers, so Vulkan rarely waits for a copy.
+		const uint32_t numImages  = bx::clamp<uint32_t>(m_desc.numBackBuffers + 1, 3, kMaxBackBuffers);
+
+		if (!m_dxgi->resize(width, height, backBufferFormat, numBuffers) )
+		{
+			BX_TRACE("Create DXGI swapchain error: creating or resizing the DXGI swap chain failed.");
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
+
+		const VkMemoryPropertyFlags deviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+		for (uint32_t ii = 0; ii < numImages; ++ii)
+		{
+			const HANDLE handle = m_dxgi->createSharedTexture(ii, width, height, textureFormat);
+
+			if (NULL == handle)
+			{
+				BX_TRACE("Create DXGI swapchain error: creating shared texture %d failed.", ii);
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
+
+			VkExternalMemoryImageCreateInfo emici;
+			emici.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+			emici.pNext       = NULL;
+			emici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+
+			VkImageCreateInfo ici;
+			ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			ici.pNext = &emici;
+			ici.flags = 0;
+			ici.imageType     = VK_IMAGE_TYPE_2D;
+			ici.format        = imageFormat;
+			ici.extent.width  = width;
+			ici.extent.height = height;
+			ici.extent.depth  = 1;
+			ici.mipLevels     = 1;
+			ici.arrayLayers   = 1;
+			ici.samples       = VK_SAMPLE_COUNT_1_BIT;
+			ici.tiling        = VK_IMAGE_TILING_OPTIMAL;
+			ici.usage         = 0
+				| VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+				| VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+				| VK_IMAGE_USAGE_TRANSFER_DST_BIT
+				;
+			ici.sharingMode           = VK_SHARING_MODE_EXCLUSIVE;
+			ici.queueFamilyIndexCount = 0;
+			ici.pQueueFamilyIndices   = NULL;
+			ici.initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED;
+
+			result = vkCreateImage(device, &ici, allocatorCb, &m_backBufferColorImage[ii]);
+
+			if (VK_SUCCESS == result)
+			{
+				VkMemoryRequirements mr;
+				vkGetImageMemoryRequirements(device, m_backBufferColorImage[ii], &mr);
+
+				VkMemoryWin32HandlePropertiesKHR mwhp;
+				mwhp.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+				mwhp.pNext = NULL;
+				mwhp.memoryTypeBits = UINT32_MAX;
+
+				if (VK_SUCCESS != vkGetMemoryWin32HandlePropertiesKHR(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT, handle, &mwhp) )
+				{
+					mwhp.memoryTypeBits = UINT32_MAX;
+				}
+
+				const int32_t memoryType = s_renderVK->selectMemoryType(mr.memoryTypeBits & mwhp.memoryTypeBits, deviceLocal, 0);
+
+				VkMemoryDedicatedAllocateInfo mdai;
+				mdai.sType  = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+				mdai.pNext  = NULL;
+				mdai.image  = m_backBufferColorImage[ii];
+				mdai.buffer = VK_NULL_HANDLE;
+
+				VkImportMemoryWin32HandleInfoKHR imwhi;
+				imwhi.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+				imwhi.pNext      = &mdai;
+				imwhi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+				imwhi.handle     = handle;
+				imwhi.name       = NULL;
+
+				VkMemoryAllocateInfo mai;
+				mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+				mai.pNext           = &imwhi;
+				mai.allocationSize  = mr.size;
+				mai.memoryTypeIndex = uint32_t(memoryType);
+
+				result = 0 > memoryType
+					? VK_ERROR_OUT_OF_DEVICE_MEMORY
+					: vkAllocateMemory(device, &mai, allocatorCb, &m_dxgiImageMemory[ii])
+					;
+
+				if (VK_SUCCESS == result)
+				{
+					result = vkBindImageMemory(device, m_backBufferColorImage[ii], m_dxgiImageMemory[ii], 0);
+				}
+			}
+
+			// Importing an NT handle does not take ownership of it.
+			CloseHandle(handle);
+
+			if (VK_SUCCESS != result)
+			{
+				BX_TRACE("Create DXGI swapchain error: importing shared texture %d failed %d: %s.", ii, result, getName(result) );
+				m_numSwapChainImages = ii + 1;
+				return result;
+			}
+
+			VkImageViewCreateInfo ivci;
+			ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			ivci.pNext = NULL;
+			ivci.flags = 0;
+			ivci.image    = m_backBufferColorImage[ii];
+			ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			ivci.format   = imageFormat;
+			ivci.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+			ivci.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+			ivci.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+			ivci.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+			ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+			ivci.subresourceRange.baseMipLevel   = 0;
+			ivci.subresourceRange.levelCount     = 1;
+			ivci.subresourceRange.baseArrayLayer = 0;
+			ivci.subresourceRange.layerCount     = 1;
+
+			result = vkCreateImageView(device, &ivci, allocatorCb, &m_backBufferColorImageView[ii]);
+
+			if (VK_SUCCESS != result)
+			{
+				m_numSwapChainImages = ii + 1;
+				return result;
+			}
+
+			setDebugObjectName(device, m_backBufferColorImageView[ii], "m_backBufferColorImageView[%d]", ii);
+
+			m_backBufferColorImageLayout[ii] = VK_IMAGE_LAYOUT_UNDEFINED;
+			m_backBufferFence[ii] = VK_NULL_HANDLE;
+			m_dxgiCopyValue[ii]   = 0;
+		}
+
+		m_numSwapChainImages = numImages;
+
+		m_sci.imageFormat        = imageFormat;
+		m_sci.imageExtent.width  = width;
+		m_sci.imageExtent.height = height;
+		m_sci.minImageCount      = numImages;
+
+		m_colorFormat = format;
+		m_depthFormat = TextureFormat::UnknownDepth;
+
+		m_supportsReadback      = true;
+		m_supportsManualResolve = true;
+
+		// The first acquire takes image 0.
+		m_backBufferColorIdx = numImages - 1;
+
+		m_needPresent             = false;
+		m_needToRecreateSwapchain = false;
+		m_dxgiRenderSubmitted     = false;
+
+		static bool s_logged = false;
+
+		if (!s_logged)
+		{
+			s_logged = true;
+			fprintf(stderr, "[bgfx] present: DXGI flip model, %u buffers, %u shared images, tearing %d\n"
+				, numBuffers
+				, numImages
+				, m_dxgi->m_tearing
+				);
+		}
+
+		return VK_SUCCESS;
+	}
+
+	void SwapChainVK::releaseDxgiSwapChain()
+	{
+		BGFX_PROFILER_SCOPE("SwapChainVK::releaseDxgiSwapChain", kColorFrame);
+
+		// Both APIs finish with the images before they are freed.
+		vkDeviceWaitIdle(s_renderVK->m_device);
+		m_dxgi->waitIdle();
+
+		for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
+		{
+			release(m_backBufferColorImageView[ii]);
+			release(m_backBufferColorImage[ii]);
+			release(m_dxgiImageMemory[ii]);
+
+			m_backBufferFence[ii] = VK_NULL_HANDLE;
+			m_dxgiCopyValue[ii]   = 0;
+		}
+
+		m_dxgi->releaseTextures();
+		m_numSwapChainImages = 0;
+		m_needPresent = false;
+	}
+
+	bool SwapChainVK::acquireDxgi(VkCommandBuffer _commandBuffer)
+	{
+		if (0 == m_numSwapChainImages
+		||  m_needToRecreateSwapchain)
+		{
+			return false;
+		}
+
+		if (!m_needPresent)
+		{
+			m_backBufferColorIdx = (m_backBufferColorIdx + 1) % m_numSwapChainImages;
+
+			if (VK_NULL_HANDLE != m_backBufferFence[m_backBufferColorIdx])
+			{
+				BGFX_PROFILER_SCOPE("vkWaitForFences", kColorWait);
+
+				const VkResult result = vkWaitForFences(
+					  s_renderVK->m_device
+					, 1
+					, &m_backBufferFence[m_backBufferColorIdx]
+					, VK_TRUE
+					, UINT64_MAX
+					);
+
+				if (s_renderVK->handleDeviceLost(result) )
+				{
+					return false;
+				}
+			}
+
+			// Direct3D 11 must have copied the image's previous frame.
+			const uint64_t copyValue = m_dxgiCopyValue[m_backBufferColorIdx];
+
+			if (0 != copyValue)
+			{
+				s_renderVK->m_cmd.addWaitSemaphore(m_dxgiCopySemaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, copyValue);
+			}
+
+			transitionImage(_commandBuffer);
+
+			m_lastImageRenderedSemaphore = m_dxgiRenderSemaphore;
+			++m_dxgiRenderValue;
+			m_dxgiRenderSubmitted = false;
+
+			m_needPresent = true;
+		}
+
+		return true;
+	}
+
+	void SwapChainVK::presentDxgi()
+	{
+		// Present only a frame whose render signal was submitted; otherwise the
+		// copy would wait for a value Vulkan never signals.
+		if (!m_needPresent
+		||  !m_dxgiRenderSubmitted)
+		{
+			return;
+		}
+
+		HRESULT hr = S_OK;
+		uint64_t copyValue;
+		{
+			BGFX_PROFILER_SCOPE("IDXGISwapChain::Present", kColorFrame);
+			copyValue = m_dxgi->present(m_backBufferColorIdx, m_dxgiRenderValue, m_vsync, &hr);
+		}
+
+		if (0 != copyValue)
+		{
+			m_dxgiCopyValue[m_backBufferColorIdx] = copyValue;
+		}
+
+		if (FAILED(hr) )
+		{
+			BX_TRACE("IDXGISwapChain::Present failed 0x%08x.", hr);
+
+			if (DXGI_ERROR_DEVICE_REMOVED == hr
+			||  DXGI_ERROR_DEVICE_RESET   == hr)
+			{
+				m_needToRecreateSwapchain = true;
+			}
+		}
+
+		m_needPresent = false;
+		m_dxgiRenderSubmitted = false;
+		m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
+	}
+#else
+	struct DxgiPresenterVK
+	{
+	};
+
+	static DxgiPresenterVK* createDxgiPresenter(void* /*_nwh*/, const SwapChain& /*_desc*/)
+	{
+		return NULL;
+	}
+
+	static void destroyDxgiPresenter(SwapChainVK& /*_swapChain*/)
+	{
+	}
+
+	VkResult SwapChainVK::createDxgiSwapChain()
+	{
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	void SwapChainVK::releaseDxgiSwapChain()
+	{
+	}
+
+	bool SwapChainVK::acquireDxgi(VkCommandBuffer /*_commandBuffer*/)
+	{
+		return false;
+	}
+
+	void SwapChainVK::presentDxgi()
+	{
+	}
+#endif // BX_PLATFORM_WINDOWS
 
 	VkResult SwapChainVK::create(VkCommandBuffer _commandBuffer, void* _nwh, const SwapChain& _desc)
 	{
@@ -11268,7 +12149,29 @@ VK_DESTROY
 
 		m_queue = s_renderVK->m_globalQueue;
 
-		result = createSurface();
+		m_surface   = VK_NULL_HANDLE;
+		m_swapChain = VK_NULL_HANDLE;
+		m_numSwapChainImages = 0;
+		m_dxgi = NULL;
+		m_dxgiRenderSemaphore = VK_NULL_HANDLE;
+		m_dxgiCopySemaphore   = VK_NULL_HANDLE;
+		m_dxgiRenderValue     = 0;
+		m_dxgiRenderSubmitted = false;
+
+		for (uint32_t ii = 0; ii < kMaxBackBuffers; ++ii)
+		{
+			m_dxgiImageMemory[ii] = VK_NULL_HANDLE;
+			m_dxgiCopyValue[ii]   = 0;
+		}
+
+		// Present through DXGI where possible (#729); the Vulkan surface and swap
+		// chain stay the fallback.
+		m_dxgi = createDxgiPresenter(_nwh, m_desc);
+
+		if (NULL == m_dxgi)
+		{
+			result = createSurface();
+		}
 
 		if (VK_SUCCESS != result)
 		{
@@ -11305,6 +12208,22 @@ VK_DESTROY
 			m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
 
 			result = createSwapChain();
+
+			if (VK_SUCCESS != result
+			&&  NULL != m_dxgi)
+			{
+				fprintf(stderr, "[bgfx] DXGI present failed (%d), using the Vulkan swap chain\n", result);
+
+				releaseSwapChain();
+				destroyDxgiPresenter(*this);
+
+				result = createSurface();
+
+				if (VK_SUCCESS == result)
+				{
+					result = createSwapChain();
+				}
+			}
 
 			if (VK_SUCCESS != result)
 			{
@@ -11367,7 +12286,7 @@ VK_DESTROY
 
 	void SwapChainVK::destroy()
 	{
-		if (VK_NULL_HANDLE != m_swapChain)
+		if (hasSwapChain() )
 		{
 			releaseFrameBuffer();
 			releaseAttachments();
@@ -11378,6 +12297,8 @@ VK_DESTROY
 			// new framebuffer with the same window would get an error at swapchain creation
 			s_renderVK->kick(true);
 		}
+
+		destroyDxgiPresenter(*this);
 
 		m_nwh = NULL;
 	}
@@ -11424,6 +12345,55 @@ VK_DESTROY
 		m_nwh   = _nwh;
 		m_desc  = _desc;
 		m_vsync = vsync;
+
+		if (NULL != m_dxgi)
+		{
+			// DXGI present (#729): no Vulkan surface; resize the DXGI swap chain
+			// and the shared images, or move the presenter to the new window.
+			if (recreateAttachments)
+			{
+				releaseFrameBuffer();
+				releaseAttachments();
+
+				if (recreateSwapchain)
+				{
+					m_lastImageRenderedSemaphore = VK_NULL_HANDLE;
+					m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
+
+					releaseSwapChain();
+
+					if (recreateSurface)
+					{
+						s_renderVK->kick(true);
+						_commandBuffer = s_renderVK->m_commandBuffer;
+
+						destroyDxgiPresenter(*this);
+						m_dxgi = createDxgiPresenter(m_nwh, m_desc);
+
+						if (NULL == m_dxgi)
+						{
+							BX_TRACE("DXGI presenter lost.");
+							m_needToRecreateSwapchain = true;
+							return;
+						}
+					}
+
+					if (0 == m_desc.width
+					||  0 == m_desc.height
+					||  VK_SUCCESS != createSwapChain() )
+					{
+						releaseSwapChain();
+						m_needToRecreateSwapchain = true;
+						return;
+					}
+				}
+
+				VK_CHECK(createAttachments(_commandBuffer) );
+				VK_CHECK(createFrameBuffer() );
+			}
+
+			return;
+		}
 
 		if (recreateAttachments)
 		{
@@ -11709,6 +12679,11 @@ VK_DESTROY
 	VkResult SwapChainVK::createSwapChain()
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::createSwapchain", kColorFrame);
+
+		if (NULL != m_dxgi)
+		{
+			return createDxgiSwapChain();
+		}
 
 		VkResult result = VK_SUCCESS;
 
@@ -12028,6 +13003,12 @@ VK_DESTROY
 	void SwapChainVK::releaseSwapChain()
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::releaseSwapChain", kColorFrame);
+
+		if (NULL != m_dxgi)
+		{
+			releaseDxgiSwapChain();
+			return;
+		}
 
 		if (isLowLatency() )
 		{
@@ -12414,6 +13395,11 @@ VK_DESTROY
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVK::acquire", kColorFrame);
 
+		if (NULL != m_dxgi)
+		{
+			return acquireDxgi(_commandBuffer);
+		}
+
 		if (VK_NULL_HANDLE == m_swapChain
 		||  m_needToRecreateSwapchain)
 		{
@@ -12515,6 +13501,12 @@ VK_DESTROY
 	{
 		BGFX_PROFILER_SCOPE("SwapChainVk::present", kColorFrame);
 
+		if (NULL != m_dxgi)
+		{
+			presentDxgi();
+			return;
+		}
+
 		if (VK_NULL_HANDLE != m_swapChain
 		&&  m_needPresent)
 		{
@@ -12601,6 +13593,46 @@ VK_DESTROY
 	void SwapChainVK::transitionImage(VkCommandBuffer _commandBuffer)
 	{
 		VkImageLayout& layout = m_backBufferColorImageLayout[m_backBufferColorIdx];
+
+		if (NULL != m_dxgi)
+		{
+			// DXGI present (#729): hand the image to Direct3D 11 after rendering
+			// (queue family external) and take it back, contents discarded,
+			// before the next frame renders into it.
+			const bool toPresent = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL == layout;
+
+			VkImageMemoryBarrier imb;
+			imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			imb.pNext = NULL;
+			imb.srcAccessMask = toPresent ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
+			imb.dstAccessMask = toPresent ? 0 : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			imb.oldLayout = toPresent ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			imb.newLayout = toPresent ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			imb.srcQueueFamilyIndex = toPresent ? s_renderVK->m_globalQueueFamily : VK_QUEUE_FAMILY_EXTERNAL;
+			imb.dstQueueFamilyIndex = toPresent ? VK_QUEUE_FAMILY_EXTERNAL : s_renderVK->m_globalQueueFamily;
+			imb.image = m_backBufferColorImage[m_backBufferColorIdx];
+			imb.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+			imb.subresourceRange.baseMipLevel   = 0;
+			imb.subresourceRange.levelCount     = 1;
+			imb.subresourceRange.baseArrayLayer = 0;
+			imb.subresourceRange.layerCount     = 1;
+
+			vkCmdPipelineBarrier(
+				  _commandBuffer
+				, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+				, toPresent ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+				, 0
+				, 0
+				, NULL
+				, 0
+				, NULL
+				, 1
+				, &imb
+				);
+
+			layout = imb.newLayout;
+			return;
+		}
 
 		const bool toPresent = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL == layout;
 
@@ -12856,7 +13888,7 @@ VK_DESTROY
 		BGFX_PROFILER_SCOPE("FrameBufferVK::acquire", kColorFrame);
 
 		if (    UINT16_MAX != m_denseIdx
-		&&  VK_NULL_HANDLE != m_swapChain.m_surface
+		&& (VK_NULL_HANDLE != m_swapChain.m_surface || NULL != m_swapChain.m_dxgi)
 		&& (m_swapChain.m_needToRecreateSwapchain || m_swapChain.m_needToRecreateSurface) )
 		{
 			const SwapChain desc = m_swapChain.m_desc;
@@ -12908,6 +13940,7 @@ VK_DESTROY
 
 		m_numSignalSemaphores = 0;
 		m_numWaitSemaphores   = 0;
+		m_timelineSubmit      = false;
 
 		m_activeCommandBuffer = VK_NULL_HANDLE;
 		m_currentFence        = VK_NULL_HANDLE;
@@ -13058,13 +14091,15 @@ VK_DESTROY
 		return result;
 	}
 
-	void CommandQueueVK::addWaitSemaphore(VkSemaphore _semaphore, VkPipelineStageFlags _waitStage)
+	void CommandQueueVK::addWaitSemaphore(VkSemaphore _semaphore, VkPipelineStageFlags _waitStage, uint64_t _timelineValue)
 	{
 		BX_ASSERT(m_numWaitSemaphores < BX_COUNTOF(m_waitSemaphores), "Too many wait semaphores.");
 
 		m_waitSemaphores[m_numWaitSemaphores]      = _semaphore;
 		m_waitSemaphoreStages[m_numWaitSemaphores] = _waitStage;
+		m_waitSemaphoreValues[m_numWaitSemaphores] = _timelineValue;
 		m_numWaitSemaphores++;
+		m_timelineSubmit |= 0 != _timelineValue;
 	}
 
 	void CommandQueueVK::addSwapChain(SwapChainVK& _swapChain)
@@ -13081,6 +14116,16 @@ VK_DESTROY
 			BX_ASSERT(m_numSignalSemaphores < BX_COUNTOF(m_signalSemaphores), "Too many signal semaphores.");
 
 			m_signalSemaphores[m_numSignalSemaphores] = _swapChain.m_lastImageRenderedSemaphore;
+			m_signalSemaphoreValues[m_numSignalSemaphores] = 0;
+
+			if (NULL != _swapChain.m_dxgi)
+			{
+				// The DXGI copy waits for this timeline value (#729).
+				m_signalSemaphoreValues[m_numSignalSemaphores] = _swapChain.m_dxgiRenderValue;
+				m_timelineSubmit = true;
+				_swapChain.m_dxgiRenderSubmitted = true;
+			}
+
 			m_numSignalSemaphores++;
 		}
 
@@ -13124,8 +14169,22 @@ VK_DESTROY
 			si.signalSemaphoreCount  = m_numSignalSemaphores;
 			si.pSignalSemaphores     = &m_signalSemaphores[0];
 
+			VkTimelineSemaphoreSubmitInfo tssi;
+
+			if (m_timelineSubmit)
+			{
+				tssi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+				tssi.pNext = NULL;
+				tssi.waitSemaphoreValueCount   = m_numWaitSemaphores;
+				tssi.pWaitSemaphoreValues      = m_waitSemaphoreValues;
+				tssi.signalSemaphoreValueCount = m_numSignalSemaphores;
+				tssi.pSignalSemaphoreValues    = m_signalSemaphoreValues;
+				si.pNext = &tssi;
+			}
+
 			m_numWaitSemaphores   = 0;
 			m_numSignalSemaphores = 0;
+			m_timelineSubmit      = false;
 
 			{
 				BGFX_PROFILER_SCOPE("vkQueueSubmit", kColorDraw);
