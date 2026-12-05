@@ -9,6 +9,7 @@
 #	include <bx/pixelformat.h>
 #	include "renderer_vk.h"
 #	include "video_vk.h"
+#	include <shared_mutex>
 #	if BX_PLATFORM_WINDOWS
 #		include <d3d11_4.h>
 #		include <dxgi1_6.h>
@@ -3254,7 +3255,7 @@ VK_IMPORT_DEVICE
 
 		void destroyShader(ShaderHandle _handle) override
 		{
-			bx::MutexScope programLock(m_pmProgramMutex);
+			std::unique_lock<std::shared_mutex> programLock(m_pmProgramMutex);
 			m_shaders[_handle.idx].destroy();
 			m_shaders.release(_handle.idx);
 			m_recUniformLayoutDirty = true;
@@ -3262,14 +3263,14 @@ VK_IMPORT_DEVICE
 
 		void createProgram(ProgramHandle _handle, ShaderHandle _vsh, ShaderHandle _fsh) override
 		{
-			bx::MutexScope programLock(m_pmProgramMutex);
+			std::unique_lock<std::shared_mutex> programLock(m_pmProgramMutex);
 			m_program.alloc(_handle.idx).create(&m_shaders[_vsh.idx], isValid(_fsh) ? &m_shaders[_fsh.idx] : NULL);
 			++m_pmProgramSerial;
 		}
 
 		void destroyProgram(ProgramHandle _handle) override
 		{
-			bx::MutexScope programLock(m_pmProgramMutex);
+			std::unique_lock<std::shared_mutex> programLock(m_pmProgramMutex);
 			m_dsCacheDirty = true;
 			m_program[_handle.idx].destroy();
 			m_program.release(_handle.idx);
@@ -5583,15 +5584,16 @@ VK_IMPORT_DEVICE
 		// Each pipeline bgfx creates is described in a manifest: states, shader
 		// hashes, vertex layouts and the render pass it was built for. The
 		// manifest goes through the same callback as the pipeline blobs
-		// (CallbackI::cacheRead/cacheWrite, id kManifestCacheId). On the next
-		// run, in each frame after programs were created, the render thread
-		// hands the entries whose program now exists to a thread that builds
-		// them from their blobs and adds them under the hash getPipelineFb
-		// looks up, so the first draw finds the pipeline ready. A pipeline drawn
-		// before the thread built it is created at its draw, as before. An entry whose program
-		// gives another hash (changed shader or layout) is dropped; one not
-		// seen for kManifestMaxAge runs is dropped. BGFX_VK_PRECREATE=0 turns
-		// it off.
+		// (CallbackI::cacheRead/cacheWrite, id kManifestCacheId) and is written
+		// within a second of each change. On the next run, in each frame after
+		// programs were created, the render thread hands the entries whose
+		// program now exists to builder threads that build them from their
+		// blobs and add them under the hash getPipelineFb looks up, so the first
+		// draw finds the pipeline ready. A pipeline drawn before a builder got to
+		// it is created at its draw, as before. An entry whose program gives
+		// another hash (changed shader or layout) is dropped; one not seen for
+		// kManifestMaxAge runs is dropped. BGFX_VK_PRECREATE=0 turns it off,
+		// BGFX_VK_PRECREATE=1 to 3 sets the number of builders.
 		static void manifestLayout(ManifestLayoutVK& _out, const VertexLayout& _layout)
 		{
 			bx::memSet(&_out, 0, sizeof(_out) );
@@ -5621,9 +5623,15 @@ VK_IMPORT_DEVICE
 
 			if (found != m_pmIndex.end() )
 			{
-				// Drawn before the thread got to it.
-				m_pmPending -= kManifestPending == m_pmState[found->second];
-				m_pmState[found->second] = kManifestUsed;
+				// Drawn before a builder got to it.
+				if (kManifestUsed != m_pmState[found->second])
+				{
+					m_pmPending -= kManifestPending == m_pmState[found->second];
+					m_pmState[found->second] = kManifestUsed;
+					++m_pmAtDraw;
+					pipelineManifestDirty();
+				}
+
 				return;
 			}
 
@@ -5661,7 +5669,18 @@ VK_IMPORT_DEVICE
 			m_pmIndex[_hash] = uint32_t(m_pmEntries.size() );
 			m_pmEntries.push_back(entry);
 			m_pmState.push_back(kManifestUsed);
-			m_pmDirty = true;
+			++m_pmNew;
+			pipelineManifestDirty();
+		}
+
+		// Under m_recCacheMutex: the manifest changed, write it within a second.
+		void pipelineManifestDirty()
+		{
+			if (!m_pmDirty)
+			{
+				m_pmDirty      = true;
+				m_pmDirtyTime  = bx::getHPCounter();
+			}
 		}
 
 		void pipelineManifestLoad()
@@ -5807,9 +5826,9 @@ VK_IMPORT_DEVICE
 				VkPipeline pipeline = VK_NULL_HANDLE;
 
 				{
-					// The render thread takes this mutex to create or destroy a
-					// program or shader.
-					bx::MutexScope programLock(m_pmProgramMutex);
+					// The render thread takes this lock alone to create or destroy
+					// a program or shader; the builders share it.
+					std::shared_lock<std::shared_mutex> programLock(m_pmProgramMutex);
 
 					const ProgramVK& program = m_program[job.program];
 
@@ -5870,9 +5889,11 @@ VK_IMPORT_DEVICE
 
 				const stl::unordered_map<uint32_t, uint32_t>::const_iterator found = m_pmIndex.find(entry.hash);
 
-				if (found != m_pmIndex.end() )
+				if (found != m_pmIndex.end()
+				&&  kManifestUsed != m_pmState[found->second])
 				{
 					m_pmState[found->second] = kManifestUsed;
+					pipelineManifestDirty();
 				}
 
 				m_pmTime += bx::getHPCounter() - start;
@@ -5893,7 +5914,22 @@ VK_IMPORT_DEVICE
 				if (m_pmEnabled)
 				{
 					pipelineManifestLoad();
-					m_pmThread.init(pipelinePrecreateThreadFn, this, 0, "bgfx - vk pipelines");
+
+					// One builder: on an RTX 4080 three took as long per pipeline
+					// together as one alone (the driver serialises the creation)
+					// and left as many pipelines to the first draw.
+					m_pmNumThreads = 1;
+					envSize = sizeof(env);
+
+					if (bx::getEnv(env, &envSize, "BGFX_VK_PRECREATE") && 1 == envSize && '1' <= env[0] && env[0] <= '3')
+					{
+						m_pmNumThreads = uint32_t(env[0] - '0');
+					}
+
+					for (uint32_t ii = 0; ii < m_pmNumThreads; ++ii)
+					{
+						m_pmThreads[ii].init(pipelinePrecreateThreadFn, this, 0, "bgfx - vk pipelines");
+					}
 				}
 			}
 
@@ -5901,8 +5937,6 @@ VK_IMPORT_DEVICE
 			{
 				return;
 			}
-
-			++m_pmFrame;
 
 			// Commands that create programs run before this frame's draws: a
 			// scan right after them gives the thread a head start on the
@@ -5914,8 +5948,16 @@ VK_IMPORT_DEVICE
 				pipelineManifestScan();
 			}
 
-			if (m_pmDirty
-			&&  0 == m_pmFrame % 600)
+			// Within a second of a change, so that a run that does not end
+			// cleanly keeps what it built. The builders set the flag too.
+			bool write;
+
+			{
+				bx::MutexScope recLock(m_recCacheMutex);
+				write = m_pmDirty && bx::getHPCounter() - m_pmDirtyTime > bx::getHPFrequency();
+			}
+
+			if (write)
 			{
 				pipelineManifestWrite();
 			}
@@ -6056,10 +6098,21 @@ VK_IMPORT_DEVICE
 				m_pmQueue.clear();
 			}
 
-			m_pmSem.post();
-			m_pmThread.shutdown();
+			m_pmSem.post(m_pmNumThreads);
 
-			fprintf(stderr, "[bgfx] vulkan: %u pipelines built at load (%.1f ms on their thread)\n", m_pmBuilt, double(m_pmTime) * 1000.0 / double(bx::getHPFrequency() ) );
+			for (uint32_t ii = 0; ii < m_pmNumThreads; ++ii)
+			{
+				m_pmThreads[ii].shutdown();
+			}
+
+			fprintf(stderr, "[bgfx] vulkan: %u pipelines built at load (%.1f ms on %u threads), %u listed and %u new ones created at their draw (%.1f ms)" "\n"
+				, m_pmBuilt
+				, double(m_pmTime) * 1000.0 / double(bx::getHPFrequency() )
+				, m_pmNumThreads
+				, m_pmAtDraw
+				, m_pmNew
+				, double(m_pmDrawTime) * 1000.0 / double(bx::getHPFrequency() )
+				);
 			pipelineManifestWrite();
 			m_pmEnabled = false;
 		}
@@ -6150,7 +6203,9 @@ VK_IMPORT_DEVICE
 				pc.layouts[ii] = _layouts[ii];
 			}
 
+			const int64_t start = bx::getHPCounter();
 			pipeline = createGraphicsPipeline(pc, hash, true);
+			m_pmDrawTime += bx::getHPCounter() - start;
 
 			m_pipelineStateCache.add(hash, pipeline);
 			pipelineMruAdd(key, pipeline);
@@ -9017,17 +9072,21 @@ VK_IMPORT_DEVICE
 		stl::vector<uint8_t>                    m_pmState;
 		stl::unordered_map<uint32_t, uint32_t>  m_pmIndex;
 		uint32_t m_pmPending = 0;
-		uint32_t m_pmFrame   = 0;
 		uint32_t m_pmProgramSerial = 0;
 		uint32_t m_pmScanSerial    = 0;
 		bool     m_pmInit    = false;
 		bool     m_pmEnabled = false;
 		bool     m_pmDirty   = false;
+		int64_t  m_pmDirtyTime = 0;
+		uint32_t m_pmAtDraw  = 0; // listed, created at their draw
+		uint32_t m_pmNew     = 0; // not listed, created at their draw
+		int64_t  m_pmDrawTime = 0; // creating pipelines at their draw
 
-		bx::Thread    m_pmThread;
+		bx::Thread    m_pmThreads[3];
+		uint32_t      m_pmNumThreads = 0;
 		bx::Semaphore m_pmSem;
 		bx::Mutex     m_pmQueueMutex;
-		bx::Mutex     m_pmProgramMutex;
+		std::shared_mutex m_pmProgramMutex;
 		stl::vector<PipelinePrecreateJobVK> m_pmQueue;
 		bool     m_pmStop  = false;
 		uint32_t m_pmBuilt = 0;
