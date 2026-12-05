@@ -3035,6 +3035,8 @@ VK_IMPORT_DEVICE
 
 		void shutdown()
 		{
+			pipelineManifestShutdown();
+
 			VK_CHECK(vkDeviceWaitIdle(m_device) );
 
 			if (m_timerQuerySupport)
@@ -3252,6 +3254,7 @@ VK_IMPORT_DEVICE
 
 		void destroyShader(ShaderHandle _handle) override
 		{
+			bx::MutexScope programLock(m_pmProgramMutex);
 			m_shaders[_handle.idx].destroy();
 			m_shaders.release(_handle.idx);
 			m_recUniformLayoutDirty = true;
@@ -3259,11 +3262,14 @@ VK_IMPORT_DEVICE
 
 		void createProgram(ProgramHandle _handle, ShaderHandle _vsh, ShaderHandle _fsh) override
 		{
+			bx::MutexScope programLock(m_pmProgramMutex);
 			m_program.alloc(_handle.idx).create(&m_shaders[_vsh.idx], isValid(_fsh) ? &m_shaders[_fsh.idx] : NULL);
+			++m_pmProgramSerial;
 		}
 
 		void destroyProgram(ProgramHandle _handle) override
 		{
+			bx::MutexScope programLock(m_pmProgramMutex);
 			m_dsCacheDirty = true;
 			m_program[_handle.idx].destroy();
 			m_program.release(_handle.idx);
@@ -4184,6 +4190,19 @@ VK_IMPORT_DEVICE
 		// creates pipelines for its run's frame buffer, not for m_fbh (#719).
 		void setBlendState(VkPipelineColorBlendStateCreateInfo& _desc, FrameBufferHandle _fbh, uint64_t _state, uint32_t _rgba = 0)
 		{
+			const FrameBufferVK& frameBuffer = getFrameBuffer(_fbh);
+
+			setBlendStateNum(_desc
+				, NULL == frameBuffer.m_nwh ? frameBuffer.m_num : 1
+				, _state
+				, _rgba
+				);
+		}
+
+		// OpenSLRR (#737): the frame buffer only gives the number of colour
+		// attachments; pipelines built at load have none to look at.
+		void setBlendStateNum(VkPipelineColorBlendStateCreateInfo& _desc, uint32_t _numAttachments, uint64_t _state, uint32_t _rgba)
+		{
 			VkPipelineColorBlendAttachmentState* bas = const_cast<VkPipelineColorBlendAttachmentState*>(_desc.pAttachments);
 
 			uint8_t writeMask = 0;
@@ -4217,12 +4236,7 @@ VK_IMPORT_DEVICE
 				bas->colorWriteMask = writeMask;
 			}
 
-			const FrameBufferVK& frameBuffer = getFrameBuffer(_fbh);
-
-			const uint32_t numAttachments = NULL == frameBuffer.m_nwh
-				? frameBuffer.m_num
-				: 1
-				;
+			const uint32_t numAttachments = _numAttachments;
 
 			if (!!(BGFX_STATE_BLEND_INDEPENDENT & _state)
 			&&  m_deviceFeatures.independentBlend )
@@ -4586,6 +4600,27 @@ VK_IMPORT_DEVICE
 			}
 
 			m_renderPassCache.add(hashKey, renderPass);
+
+			// OpenSLRR (#737): what built this pass, so that a pipeline from
+			// the manifest gets a compatible pass before its frame buffer exists.
+			{
+				RenderPassDescVK desc;
+				bx::memSet(&desc, 0, sizeof(desc) );
+				desc.num        = _num;
+				desc.hasResolve = NULL != _resolve;
+				desc.depthFlags = _depthFlags;
+				desc.clearFlags = _clearFlags;
+				desc.samples    = uint32_t(_samples);
+
+				for (uint8_t ii = 0; ii < _num; ++ii)
+				{
+					desc.formats[ii] = uint32_t(_formats[ii]);
+					desc.aspects[ii] = uint32_t(_aspects[ii]);
+					desc.resolve[ii] = NULL != _resolve && _resolve[ii];
+				}
+
+				m_renderPassDescs[hashKey] = desc;
+			}
 
 			*_outRenderPass = renderPass;
 
@@ -5175,6 +5210,860 @@ VK_IMPORT_DEVICE
 			return getPipelineFb(m_fbh, _state, _rgba, _stencil, _numStreams, _layouts, _program, _numInstanceData, _depthClamp, _depthBias, _slopeScale, _biasClamp, _sampleMask);
 		}
 
+		// OpenSLRR (#737): the pipeline's key in m_pipelineStateCache and the
+		// disk cache, from the program, states, layouts and render pass.
+		uint32_t pipelineHash(const ProgramVK& program, uint64_t _state, uint32_t _rgba, uint64_t _stencil, uint32_t _sampleMask, uint8_t _numStreams, const VertexLayout* const* _layouts, uint8_t _numInstanceData, bool _depthClamp, int32_t _depthBias, float _slopeScale, float _biasClamp, uint32_t _renderPassHashKey)
+		{
+			VertexLayout layout;
+			bx::memSet(layout.m_attributes, 0, sizeof(layout.m_attributes) );
+			if (0 < _numStreams)
+			{
+				bx::memCopy(&layout, _layouts[0], sizeof(VertexLayout) );
+				const uint16_t* attrMask = program.m_vsh->m_attrMask;
+
+				for (uint32_t ii = 0; ii < Attrib::Count; ++ii)
+				{
+					uint16_t mask = attrMask[ii];
+					uint16_t attr = (layout.m_attributes[ii] & mask);
+					layout.m_attributes[ii] = attr == 0 ? UINT16_MAX : attr == UINT16_MAX ? 0 : attr;
+				}
+			}
+
+			bx::HashMurmur2A murmur;
+			murmur.begin();
+			murmur.add(_state);
+			murmur.add(!!(BGFX_STATE_BLEND_INDEPENDENT & _state) ? _rgba : 0);
+			murmur.add(_sampleMask);
+			murmur.add(_stencil);
+			murmur.add(program.m_vsh->m_hash);
+			murmur.add(program.m_vsh->m_attrMask, sizeof(program.m_vsh->m_attrMask) );
+
+			if (NULL != program.m_fsh)
+			{
+				murmur.add(program.m_fsh->m_hash);
+			}
+
+			for (uint8_t ii = 0; ii < _numStreams; ++ii)
+			{
+				murmur.add(_layouts[ii]->m_hash);
+			}
+
+			murmur.add(layout.m_attributes, sizeof(layout.m_attributes) );
+			murmur.add(_numInstanceData);
+			murmur.add(_depthClamp);
+			murmur.add(_depthBias);
+			murmur.add(_slopeScale);
+			murmur.add(_biasClamp);
+			murmur.add(_renderPassHashKey);
+			return murmur.end();
+		}
+
+		struct PipelineCreateVK
+		{
+			const ProgramVK*    program;
+			const VertexLayout* layouts[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+			uint64_t state;
+			uint64_t stencil;
+			uint32_t rgba;
+			uint32_t sampleMask;
+			int32_t  depthBias;
+			float    slopeScale;
+			float    biasClamp;
+			uint32_t numColorAttachments;
+			VkSampleCountFlagBits samples;
+			VkRenderPass renderPass;
+			uint8_t  numStreams;
+			uint8_t  numInstanceData;
+			bool     depthClamp;
+		};
+
+		// OpenSLRR (#737): builds a pipeline from its disk cache blob and stores
+		// the blob back; thread safe except for _merge.
+		VkPipeline createGraphicsPipeline(const PipelineCreateVK& _pc, uint32_t hash, bool _merge)
+		{
+			const ProgramVK& program        = *_pc.program;
+			const uint64_t   _state         = _pc.state;
+			const uint64_t   _stencil       = _pc.stencil;
+			const uint32_t   _rgba          = _pc.rgba;
+			const uint32_t   _sampleMask    = _pc.sampleMask;
+			const uint8_t    _numStreams    = _pc.numStreams;
+			const uint8_t    _numInstanceData = _pc.numInstanceData;
+			const bool       _depthClamp    = _pc.depthClamp;
+			const int32_t    _depthBias     = _pc.depthBias;
+			const float      _slopeScale    = _pc.slopeScale;
+			const float      _biasClamp     = _pc.biasClamp;
+			VkPipeline pipeline = VK_NULL_HANDLE;
+
+			VkPipelineColorBlendAttachmentState blendAttachmentState[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+			VkPipelineColorBlendStateCreateInfo colorBlendState;
+			colorBlendState.pAttachments = blendAttachmentState;
+			setBlendStateNum(colorBlendState, _pc.numColorAttachments, _state, _rgba);
+
+			VkPipelineInputAssemblyStateCreateInfo inputAssemblyState;
+			inputAssemblyState.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+			inputAssemblyState.pNext = NULL;
+			inputAssemblyState.flags = 0;
+			inputAssemblyState.topology = s_primInfo[(_state&BGFX_STATE_PT_MASK) >> BGFX_STATE_PT_SHIFT].m_topology;
+			inputAssemblyState.primitiveRestartEnable = (false
+				|| VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP == inputAssemblyState.topology
+				|| VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     == inputAssemblyState.topology
+				)
+				? VK_TRUE
+				: VK_FALSE
+				;
+
+			VkPipelineRasterizationStateCreateInfo rasterizationState;
+			setRasterizerState(rasterizationState, _state, m_wireframe, _depthClamp, _depthBias, _slopeScale, _biasClamp);
+
+			VkBaseInStructure* nextRasterizationState = (VkBaseInStructure*)&rasterizationState;
+
+			VkPipelineRasterizationConservativeStateCreateInfoEXT conservativeRasterizationState;
+			if (s_extension[Extension::EXT_conservative_rasterization].m_supported)
+			{
+				nextRasterizationState->pNext = (VkBaseInStructure*)&conservativeRasterizationState;
+				nextRasterizationState = (VkBaseInStructure*)&conservativeRasterizationState;
+				setConservativeRasterizerState(conservativeRasterizationState, _state);
+			}
+
+			VkPipelineRasterizationLineStateCreateInfoEXT lineRasterizationState;
+			if (m_lineAASupport)
+			{
+				nextRasterizationState->pNext = (VkBaseInStructure*)&lineRasterizationState;
+				nextRasterizationState = (VkBaseInStructure*)&lineRasterizationState;
+				setLineRasterizerState(lineRasterizationState, _state);
+			}
+
+			VkPipelineDepthStencilStateCreateInfo depthStencilState;
+			setDepthStencilState(depthStencilState, _state, _stencil);
+
+			VkVertexInputBindingDescription  inputBinding[BGFX_CONFIG_MAX_VERTEX_STREAMS + 1];
+			VkVertexInputAttributeDescription inputAttrib[Attrib::Count + BGFX_CONFIG_MAX_INSTANCE_DATA_COUNT];
+
+			VkPipelineVertexInputStateCreateInfo vertexInputState;
+			vertexInputState.pVertexBindingDescriptions   = inputBinding;
+			vertexInputState.pVertexAttributeDescriptions = inputAttrib;
+			setInputLayout(vertexInputState, _numStreams, const_cast<const VertexLayout**>(_pc.layouts), program, _numInstanceData);
+
+			const VkDynamicState dynamicStates[] =
+			{
+				VK_DYNAMIC_STATE_VIEWPORT,
+				VK_DYNAMIC_STATE_SCISSOR,
+				VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+				VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+				VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+				VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+				VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, // optional
+			};
+
+			VkPipelineDynamicStateCreateInfo dynamicState;
+			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+			dynamicState.pNext = NULL;
+			dynamicState.flags = 0;
+			dynamicState.dynamicStateCount = BX_COUNTOF(dynamicStates) -
+				(m_variableRateShadingSupported ? 0 : 1)
+				;
+			dynamicState.pDynamicStates = dynamicStates;
+
+			VkPipelineShaderStageCreateInfo shaderStages[2];
+			shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			shaderStages[0].pNext = NULL;
+			shaderStages[0].flags = 0;
+			shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+			shaderStages[0].module = program.m_vsh->m_module;
+			shaderStages[0].pName  = "main";
+			shaderStages[0].pSpecializationInfo = NULL;
+
+			if (NULL != program.m_fsh)
+			{
+				shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+				shaderStages[1].pNext = NULL;
+				shaderStages[1].flags = 0;
+				shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+				shaderStages[1].module = program.m_fsh->m_module;
+				shaderStages[1].pName  = "main";
+				shaderStages[1].pSpecializationInfo = NULL;
+			}
+
+			VkPipelineViewportStateCreateInfo viewportState;
+			viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+			viewportState.pNext = NULL;
+			viewportState.flags = 0;
+			viewportState.viewportCount = 1;
+			viewportState.pViewports    = NULL;
+			viewportState.scissorCount  = 1;
+			viewportState.pScissors     = NULL;
+
+			VkPipelineMultisampleStateCreateInfo multisampleState;
+			multisampleState.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+			multisampleState.pNext = NULL;
+			multisampleState.flags = 0;
+			multisampleState.rasterizationSamples  = _pc.samples;
+			multisampleState.sampleShadingEnable   = VK_FALSE;
+			multisampleState.minSampleShading      = 0.0f;
+			const VkSampleMask sampleMask          = _sampleMask;
+			multisampleState.pSampleMask           = UINT32_MAX == _sampleMask ? NULL : &sampleMask;
+			multisampleState.alphaToCoverageEnable = !!(BGFX_STATE_BLEND_ALPHA_TO_COVERAGE & _state);
+			multisampleState.alphaToOneEnable      = VK_FALSE;
+
+			VkGraphicsPipelineCreateInfo graphicsPipeline;
+			graphicsPipeline.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+			graphicsPipeline.pNext = NULL;
+			graphicsPipeline.flags = 0;
+			graphicsPipeline.stageCount = NULL == program.m_fsh ? 1 : 2;
+			graphicsPipeline.pStages    = shaderStages;
+			graphicsPipeline.pVertexInputState   = &vertexInputState;
+			graphicsPipeline.pInputAssemblyState = &inputAssemblyState;
+			graphicsPipeline.pTessellationState  = NULL;
+			graphicsPipeline.pViewportState      = &viewportState;
+			graphicsPipeline.pRasterizationState = &rasterizationState;
+			graphicsPipeline.pMultisampleState   = &multisampleState;
+			graphicsPipeline.pDepthStencilState  = &depthStencilState;
+			graphicsPipeline.pColorBlendState    = &colorBlendState;
+			graphicsPipeline.pDynamicState       = &dynamicState;
+			graphicsPipeline.layout     = program.m_pipelineLayout;
+			graphicsPipeline.renderPass = _pc.renderPass;
+			graphicsPipeline.subpass    = 0;
+			graphicsPipeline.basePipelineHandle = VK_NULL_HANDLE;
+			graphicsPipeline.basePipelineIndex  = 0;
+
+			uint32_t length = g_callback->cacheReadSize(hash);
+			bool cached = length > 0;
+
+			void* cachedData = NULL;
+
+			VkPipelineCacheCreateInfo pcci;
+			pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+			pcci.pNext = NULL;
+			pcci.flags = 0;
+			pcci.initialDataSize = 0;
+			pcci.pInitialData    = NULL;
+
+			if (cached)
+			{
+				cachedData = bx::alloc(g_allocator, length);
+				if (g_callback->cacheRead(hash, cachedData, length) )
+				{
+					BX_TRACE("Loading cached pipeline state (size %d).", length);
+					bx::MemoryReader reader(cachedData, length);
+
+					pcci.initialDataSize = (size_t)reader.remaining();
+					pcci.pInitialData    = reader.getDataPtr();
+				}
+			}
+
+			VkPipelineCache cache;
+			VK_CHECK(vkCreatePipelineCache(m_device, &pcci, m_allocatorCb, &cache) );
+
+			const VkResult result = vkCreateGraphicsPipelines(
+				  m_device
+				, cache
+				, 1
+				, &graphicsPipeline
+				, m_allocatorCb
+				, &pipeline
+				);
+
+			BGFX_FATAL(VK_SUCCESS == result && VK_NULL_HANDLE != pipeline
+				, Fatal::InvalidShader
+				, "Failed to create graphics PSO! vkCreateGraphicsPipelines failed %d: %s."
+				, result
+				, getName(result)
+				);
+
+			size_t dataSize;
+			VK_CHECK(vkGetPipelineCacheData(m_device, cache, &dataSize, NULL) );
+
+			if (0 < dataSize)
+			{
+				if (length < dataSize)
+				{
+					cachedData = bx::realloc(g_allocator, cachedData, dataSize);
+				}
+
+				VK_CHECK(vkGetPipelineCacheData(m_device, cache, &dataSize, cachedData) );
+				g_callback->cacheWrite(hash, cachedData, (uint32_t)dataSize);
+			}
+
+			// m_pipelineCache is not synchronized: only the render thread's
+			// creations, under m_recCacheMutex, merge into it.
+			if (_merge)
+			{
+				VK_CHECK(vkMergePipelineCaches(m_device, m_pipelineCache, 1, &cache) );
+			}
+
+			vkDestroyPipelineCache(m_device, cache, m_allocatorCb);
+
+			if (NULL != cachedData)
+			{
+				bx::free(g_allocator, cachedData);
+			}
+
+			return pipeline;
+		}
+
+		// OpenSLRR (#737): manifest types, see pipelineManifestFrame.
+		struct RenderPassDescVK
+		{
+			uint32_t formats[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+			uint32_t aspects[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+			uint8_t  resolve[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+			uint32_t samples;
+			uint16_t clearFlags;
+			uint8_t  num;
+			uint8_t  hasResolve;
+			uint8_t  depthFlags;
+			uint8_t  pad[3];
+		};
+
+		struct ManifestLayoutVK
+		{
+			uint32_t hash;
+			uint16_t stride;
+			uint16_t offset[Attrib::Count];
+			uint16_t attributes[Attrib::Count];
+		};
+
+		struct PipelineManifestEntryVK
+		{
+			uint64_t state;
+			uint64_t stencil;
+			uint32_t hash;
+			uint32_t renderPassHash;
+			uint32_t rgba;
+			uint32_t sampleMask;
+			uint32_t vshHash;
+			uint32_t fshHash;
+			int32_t  depthBias;
+			float    slopeScale;
+			float    biasClamp;
+			uint8_t  numStreams;
+			uint8_t  numInstanceData;
+			uint8_t  depthClamp;
+			uint8_t  age;
+			uint8_t  numColorAttachments;
+			uint8_t  pad[3];
+			ManifestLayoutVK layouts[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+			RenderPassDescVK pass;
+		};
+
+		struct PipelineManifestHeaderVK
+		{
+			uint32_t magic;
+			uint32_t version;
+			uint32_t entrySize;
+			uint32_t count;
+			uint32_t vendorId;
+			uint32_t deviceId;
+			uint32_t driverVersion;
+			uint32_t pad;
+		};
+
+		struct PipelinePrecreateJobVK
+		{
+			PipelineManifestEntryVK entry;
+			uint16_t     program;
+			VkRenderPass renderPass;
+		};
+
+		enum : uint8_t
+		{
+			kManifestPending, // loaded, program not seen yet
+			kManifestQueued,  // handed to the precreate thread
+			kManifestUsed,    // built or used in this run
+			kManifestDropped, // its program no longer gives the same hash
+		};
+
+		static constexpr uint64_t kManifestCacheId   = UINT64_C(0x534c52524d414e49); // "SLRRMANI"
+		static constexpr uint32_t kManifestMagic     = 0x4d504c53; // "SLPM"
+		static constexpr uint32_t kManifestVersion   = 2;
+		static constexpr uint8_t  kManifestMaxAge    = 4;
+
+		// OpenSLRR (#737): pipelines built at load.
+		//
+		// Each pipeline bgfx creates is described in a manifest: states, shader
+		// hashes, vertex layouts and the render pass it was built for. The
+		// manifest goes through the same callback as the pipeline blobs
+		// (CallbackI::cacheRead/cacheWrite, id kManifestCacheId). On the next
+		// run, in each frame after programs were created, the render thread
+		// hands the entries whose program now exists to a thread that builds
+		// them from their blobs and adds them under the hash getPipelineFb
+		// looks up, so the first draw finds the pipeline ready. A pipeline drawn
+		// before the thread built it is created at its draw, as before. An entry whose program
+		// gives another hash (changed shader or layout) is dropped; one not
+		// seen for kManifestMaxAge runs is dropped. BGFX_VK_PRECREATE=0 turns
+		// it off.
+		static void manifestLayout(ManifestLayoutVK& _out, const VertexLayout& _layout)
+		{
+			bx::memSet(&_out, 0, sizeof(_out) );
+			_out.hash   = _layout.m_hash;
+			_out.stride = _layout.m_stride;
+			bx::memCopy(_out.offset,     _layout.m_offset,     sizeof(_out.offset) );
+			bx::memCopy(_out.attributes, _layout.m_attributes, sizeof(_out.attributes) );
+		}
+
+		static void manifestLayout(VertexLayout& _out, const ManifestLayoutVK& _layout)
+		{
+			_out.m_hash   = _layout.hash;
+			_out.m_stride = _layout.stride;
+			bx::memCopy(_out.m_offset,     _layout.offset,     sizeof(_layout.offset) );
+			bx::memCopy(_out.m_attributes, _layout.attributes, sizeof(_layout.attributes) );
+		}
+
+		// Under m_recCacheMutex (getPipelineFb).
+		void pipelineManifestRecord(uint32_t _hash, uint32_t _renderPassHash, const PipelineCreateVK& _pc)
+		{
+			if (!m_pmEnabled)
+			{
+				return;
+			}
+
+			const stl::unordered_map<uint32_t, uint32_t>::const_iterator found = m_pmIndex.find(_hash);
+
+			if (found != m_pmIndex.end() )
+			{
+				// Drawn before the thread got to it.
+				m_pmPending -= kManifestPending == m_pmState[found->second];
+				m_pmState[found->second] = kManifestUsed;
+				return;
+			}
+
+			const stl::unordered_map<uint32_t, RenderPassDescVK>::const_iterator pass = m_renderPassDescs.find(_renderPassHash);
+
+			if (pass == m_renderPassDescs.end() )
+			{
+				return;
+			}
+
+			PipelineManifestEntryVK entry;
+			bx::memSet(&entry, 0, sizeof(entry) );
+			entry.state           = _pc.state;
+			entry.stencil         = _pc.stencil;
+			entry.hash            = _hash;
+			entry.renderPassHash  = _renderPassHash;
+			entry.rgba            = _pc.rgba;
+			entry.sampleMask      = _pc.sampleMask;
+			entry.vshHash         = _pc.program->m_vsh->m_hash;
+			entry.fshHash         = NULL != _pc.program->m_fsh ? _pc.program->m_fsh->m_hash : 0;
+			entry.depthBias       = _pc.depthBias;
+			entry.slopeScale      = _pc.slopeScale;
+			entry.biasClamp       = _pc.biasClamp;
+			entry.numStreams      = _pc.numStreams;
+			entry.numInstanceData = _pc.numInstanceData;
+			entry.depthClamp      = _pc.depthClamp;
+			entry.numColorAttachments = uint8_t(_pc.numColorAttachments);
+			entry.pass            = pass->second;
+
+			for (uint32_t ii = 0; ii < _pc.numStreams; ++ii)
+			{
+				manifestLayout(entry.layouts[ii], *_pc.layouts[ii]);
+			}
+
+			m_pmIndex[_hash] = uint32_t(m_pmEntries.size() );
+			m_pmEntries.push_back(entry);
+			m_pmState.push_back(kManifestUsed);
+			m_pmDirty = true;
+		}
+
+		void pipelineManifestLoad()
+		{
+			const uint32_t size = g_callback->cacheReadSize(kManifestCacheId);
+
+			if (size < sizeof(PipelineManifestHeaderVK) )
+			{
+				return;
+			}
+
+			stl::vector<uint8_t> data(size);
+
+			if (!g_callback->cacheRead(kManifestCacheId, data.data(), size) )
+			{
+				return;
+			}
+
+			PipelineManifestHeaderVK header;
+			bx::memCopy(&header, data.data(), sizeof(header) );
+
+			if (kManifestMagic   != header.magic
+			||  kManifestVersion != header.version
+			||  sizeof(PipelineManifestEntryVK) != header.entrySize
+			||  m_deviceProperties.vendorID      != header.vendorId
+			||  m_deviceProperties.deviceID      != header.deviceId
+			||  m_deviceProperties.driverVersion != header.driverVersion
+			||  size != sizeof(header) + uint64_t(header.count) * header.entrySize)
+			{
+				return;
+			}
+
+			bx::MutexScope recLock(m_recCacheMutex);
+
+			for (uint32_t ii = 0; ii < header.count; ++ii)
+			{
+				PipelineManifestEntryVK entry;
+				bx::memCopy(&entry, &data[sizeof(header) + ii * sizeof(entry)], sizeof(entry) );
+
+				if (entry.numStreams > BGFX_CONFIG_MAX_VERTEX_STREAMS
+				||  entry.pass.num   > BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS
+				||  m_pmIndex.end() != m_pmIndex.find(entry.hash) )
+				{
+					continue;
+				}
+
+				m_pmIndex[entry.hash] = uint32_t(m_pmEntries.size() );
+				m_pmEntries.push_back(entry);
+				m_pmState.push_back(kManifestPending);
+				++m_pmPending;
+			}
+		}
+
+		// The manifest as it stands: entries used this run get age 0, the
+		// others one more, dropped at kManifestMaxAge.
+		void pipelineManifestWrite()
+		{
+			stl::vector<uint8_t> data;
+
+			{
+				bx::MutexScope recLock(m_recCacheMutex);
+
+				PipelineManifestHeaderVK header;
+				bx::memSet(&header, 0, sizeof(header) );
+				header.magic         = kManifestMagic;
+				header.version       = kManifestVersion;
+				header.entrySize     = sizeof(PipelineManifestEntryVK);
+				header.vendorId      = m_deviceProperties.vendorID;
+				header.deviceId      = m_deviceProperties.deviceID;
+				header.driverVersion = m_deviceProperties.driverVersion;
+
+				data.resize(sizeof(header) + m_pmEntries.size() * sizeof(PipelineManifestEntryVK) );
+				uint32_t count = 0;
+
+				for (uint32_t ii = 0, num = uint32_t(m_pmEntries.size() ); ii < num; ++ii)
+				{
+					PipelineManifestEntryVK entry = m_pmEntries[ii];
+
+					if (kManifestDropped == m_pmState[ii])
+					{
+						continue;
+					}
+
+					if (kManifestPending == m_pmState[ii])
+					{
+						if (entry.age + 1 >= kManifestMaxAge)
+						{
+							continue;
+						}
+
+						++entry.age;
+					}
+					else
+					{
+						entry.age = 0;
+					}
+
+					bx::memCopy(&data[sizeof(header) + count * sizeof(entry)], &entry, sizeof(entry) );
+					++count;
+				}
+
+				header.count = count;
+				bx::memCopy(data.data(), &header, sizeof(header) );
+				data.resize(sizeof(header) + count * sizeof(PipelineManifestEntryVK) );
+				m_pmDirty = false;
+			}
+
+			g_callback->cacheWrite(kManifestCacheId, data.data(), uint32_t(data.size() ) );
+		}
+
+		static int32_t pipelinePrecreateThreadFn(bx::Thread* /*_thread*/, void* _userData)
+		{
+			return static_cast<RendererContextVK*>(_userData)->pipelinePrecreateLoop();
+		}
+
+		int32_t pipelinePrecreateLoop()
+		{
+			for (;;)
+			{
+				m_pmSem.wait();
+
+				PipelinePrecreateJobVK job;
+
+				{
+					bx::MutexScope lock(m_pmQueueMutex);
+
+					if (m_pmStop)
+					{
+						return 0;
+					}
+
+					if (m_pmQueue.empty() )
+					{
+						continue;
+					}
+
+					job = m_pmQueue.back();
+					m_pmQueue.pop_back();
+				}
+
+				const int64_t start = bx::getHPCounter();
+				const PipelineManifestEntryVK& entry = job.entry;
+				VkPipeline pipeline = VK_NULL_HANDLE;
+
+				{
+					// The render thread takes this mutex to create or destroy a
+					// program or shader.
+					bx::MutexScope programLock(m_pmProgramMutex);
+
+					const ProgramVK& program = m_program[job.program];
+
+					if (NULL == program.m_vsh
+					||  program.m_vsh->m_hash != entry.vshHash
+					||  (NULL != program.m_fsh ? program.m_fsh->m_hash : 0) != entry.fshHash)
+					{
+						continue;
+					}
+
+					{
+						bx::MutexScope recLock(m_recCacheMutex);
+
+						if (VK_NULL_HANDLE != m_pipelineStateCache.find(entry.hash) )
+						{
+							continue;
+						}
+					}
+
+					VertexLayout layouts[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+
+					PipelineCreateVK pc;
+					pc.program         = &program;
+					pc.state           = entry.state;
+					pc.stencil         = entry.stencil;
+					pc.rgba            = entry.rgba;
+					pc.sampleMask      = entry.sampleMask;
+					pc.numStreams      = entry.numStreams;
+					pc.numInstanceData = entry.numInstanceData;
+					pc.depthClamp      = 0 != entry.depthClamp;
+					pc.depthBias       = entry.depthBias;
+					pc.slopeScale      = entry.slopeScale;
+					pc.biasClamp       = entry.biasClamp;
+					pc.numColorAttachments = entry.numColorAttachments;
+					pc.samples         = VkSampleCountFlagBits(entry.pass.samples);
+					pc.renderPass      = job.renderPass;
+
+					for (uint32_t ii = 0; ii < entry.numStreams; ++ii)
+					{
+						manifestLayout(layouts[ii], entry.layouts[ii]);
+						pc.layouts[ii] = &layouts[ii];
+					}
+
+					pipeline = createGraphicsPipeline(pc, entry.hash, false);
+				}
+
+				bx::MutexScope recLock(m_recCacheMutex);
+
+				if (VK_NULL_HANDLE != m_pipelineStateCache.find(entry.hash) )
+				{
+					vkDestroyPipeline(m_device, pipeline, m_allocatorCb);
+				}
+				else
+				{
+					m_pipelineStateCache.add(entry.hash, pipeline);
+					++m_pmBuilt;
+				}
+
+				const stl::unordered_map<uint32_t, uint32_t>::const_iterator found = m_pmIndex.find(entry.hash);
+
+				if (found != m_pmIndex.end() )
+				{
+					m_pmState[found->second] = kManifestUsed;
+				}
+
+				m_pmTime += bx::getHPCounter() - start;
+			}
+		}
+
+		// Render thread, before recording a frame.
+		void pipelineManifestFrame()
+		{
+			if (!m_pmInit)
+			{
+				m_pmInit = true;
+
+				char env[8];
+				uint32_t envSize = sizeof(env);
+				m_pmEnabled = !(bx::getEnv(env, &envSize, "BGFX_VK_PRECREATE") && 1 == envSize && '0' == env[0]);
+
+				if (m_pmEnabled)
+				{
+					pipelineManifestLoad();
+					m_pmThread.init(pipelinePrecreateThreadFn, this, 0, "bgfx - vk pipelines");
+				}
+			}
+
+			if (!m_pmEnabled)
+			{
+				return;
+			}
+
+			++m_pmFrame;
+
+			// Commands that create programs run before this frame's draws: a
+			// scan right after them gives the thread a head start on the
+			// pipelines the frame is about to draw.
+			if (0 < m_pmPending
+			&&  m_pmScanSerial != m_pmProgramSerial)
+			{
+				m_pmScanSerial = m_pmProgramSerial;
+				pipelineManifestScan();
+			}
+
+			if (m_pmDirty
+			&&  0 == m_pmFrame % 600)
+			{
+				pipelineManifestWrite();
+			}
+		}
+
+		// Queues the pending entries whose program now exists.
+		void pipelineManifestScan()
+		{
+			typedef stl::unordered_map<uint64_t, uint16_t> ProgramMap;
+			ProgramMap programs;
+
+			m_program.each([&](ProgramVK& _program)
+			{
+				if (NULL != _program.m_vsh
+				&&  VK_NULL_HANDLE != _program.m_pipelineLayout)
+				{
+					const uint64_t key = (uint64_t(_program.m_vsh->m_hash) << 32) | (NULL != _program.m_fsh ? _program.m_fsh->m_hash : 0);
+					programs.insert(stl::make_pair(key, m_program.indexOf(_program) ) );
+				}
+			});
+
+			stl::vector<uint32_t> pending;
+			stl::vector<PipelineManifestEntryVK> entries;
+
+			{
+				bx::MutexScope recLock(m_recCacheMutex);
+
+				for (uint32_t ii = 0, num = uint32_t(m_pmEntries.size() ); ii < num; ++ii)
+				{
+					if (kManifestPending == m_pmState[ii])
+					{
+						pending.push_back(ii);
+						entries.push_back(m_pmEntries[ii]);
+					}
+				}
+			}
+
+			stl::vector<PipelinePrecreateJobVK> jobs;
+			stl::vector<uint8_t> states(pending.size(), kManifestPending);
+
+			for (uint32_t ii = 0, num = uint32_t(pending.size() ); ii < num; ++ii)
+			{
+				const PipelineManifestEntryVK& entry = entries[ii];
+				const ProgramMap::const_iterator found = programs.find( (uint64_t(entry.vshHash) << 32) | entry.fshHash);
+
+				if (found == programs.end() )
+				{
+					continue;
+				}
+
+				const ProgramVK& program = m_program[found->second];
+
+				VertexLayout layouts[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+				const VertexLayout* layoutPtrs[BGFX_CONFIG_MAX_VERTEX_STREAMS];
+
+				for (uint32_t jj = 0; jj < entry.numStreams; ++jj)
+				{
+					manifestLayout(layouts[jj], entry.layouts[jj]);
+					layoutPtrs[jj] = &layouts[jj];
+				}
+
+				const uint32_t hash = pipelineHash(program, entry.state, entry.rgba, entry.stencil, entry.sampleMask, entry.numStreams, layoutPtrs, entry.numInstanceData, 0 != entry.depthClamp, entry.depthBias, entry.slopeScale, entry.biasClamp, entry.renderPassHash);
+
+				if (hash != entry.hash)
+				{
+					states[ii] = kManifestDropped;
+					continue;
+				}
+
+				VkFormat formats[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+				VkImageAspectFlags aspects[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+				bool resolve[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
+
+				for (uint32_t jj = 0; jj < entry.pass.num; ++jj)
+				{
+					formats[jj] = VkFormat(entry.pass.formats[jj]);
+					aspects[jj] = VkImageAspectFlags(entry.pass.aspects[jj]);
+					resolve[jj] = 0 != entry.pass.resolve[jj];
+				}
+
+				VkRenderPass renderPass = VK_NULL_HANDLE;
+				uint32_t renderPassHash = 0;
+
+				if (VK_SUCCESS != getRenderPass(entry.pass.num, formats, aspects, entry.pass.hasResolve ? resolve : NULL, VkSampleCountFlagBits(entry.pass.samples), entry.pass.clearFlags, entry.pass.depthFlags, &renderPass, &renderPassHash)
+				||  renderPassHash != entry.renderPassHash)
+				{
+					states[ii] = kManifestDropped;
+					continue;
+				}
+
+				PipelinePrecreateJobVK job;
+				job.entry      = entry;
+				job.program    = found->second;
+				job.renderPass = renderPass;
+				jobs.push_back(job);
+				states[ii] = kManifestQueued;
+			}
+
+			{
+				bx::MutexScope recLock(m_recCacheMutex);
+
+				for (uint32_t ii = 0, num = uint32_t(pending.size() ); ii < num; ++ii)
+				{
+					if (kManifestPending  == m_pmState[pending[ii] ]
+					&&  kManifestPending  != states[ii])
+					{
+						m_pmState[pending[ii] ] = states[ii];
+						--m_pmPending;
+					}
+				}
+			}
+
+			if (!jobs.empty() )
+			{
+				{
+					bx::MutexScope lock(m_pmQueueMutex);
+					// Popped from the back: queue in reverse to build in manifest order.
+					for (uint32_t ii = uint32_t(jobs.size() ); 0 < ii; --ii)
+					{
+						m_pmQueue.push_back(jobs[ii - 1]);
+					}
+				}
+
+				m_pmSem.post(uint32_t(jobs.size() ) );
+			}
+		}
+
+		void pipelineManifestShutdown()
+		{
+			if (!m_pmEnabled)
+			{
+				return;
+			}
+
+			{
+				bx::MutexScope lock(m_pmQueueMutex);
+				m_pmStop = true;
+				m_pmQueue.clear();
+			}
+
+			m_pmSem.post();
+			m_pmThread.shutdown();
+
+			fprintf(stderr, "[bgfx] vulkan: %u pipelines built at load (%.1f ms on their thread)\n", m_pmBuilt, double(m_pmTime) * 1000.0 / double(bx::getHPFrequency() ) );
+			pipelineManifestWrite();
+			m_pmEnabled = false;
+		}
+
 		VkPipeline getPipelineFb(FrameBufferHandle _fbh, uint64_t _state, uint32_t _rgba, uint64_t _stencil, uint8_t _numStreams, const VertexLayout** _layouts, ProgramHandle _program, uint8_t _numInstanceData, bool _depthClamp, int32_t _depthBias, float _slopeScale, float _biasClamp, uint32_t _sampleMask)
 		{
 			bx::MutexScope recLock(m_recCacheMutex);
@@ -5230,47 +6119,7 @@ VK_IMPORT_DEVICE
 				}
 			}
 
-			VertexLayout layout;
-			if (0 < _numStreams)
-			{
-				bx::memCopy(&layout, _layouts[0], sizeof(VertexLayout) );
-				const uint16_t* attrMask = program.m_vsh->m_attrMask;
-
-				for (uint32_t ii = 0; ii < Attrib::Count; ++ii)
-				{
-					uint16_t mask = attrMask[ii];
-					uint16_t attr = (layout.m_attributes[ii] & mask);
-					layout.m_attributes[ii] = attr == 0 ? UINT16_MAX : attr == UINT16_MAX ? 0 : attr;
-				}
-			}
-
-			bx::HashMurmur2A murmur;
-			murmur.begin();
-			murmur.add(_state);
-			murmur.add(!!(BGFX_STATE_BLEND_INDEPENDENT & _state) ? _rgba : 0);
-			murmur.add(_sampleMask);
-			murmur.add(_stencil);
-			murmur.add(program.m_vsh->m_hash);
-			murmur.add(program.m_vsh->m_attrMask, sizeof(program.m_vsh->m_attrMask) );
-
-			if (NULL != program.m_fsh)
-			{
-				murmur.add(program.m_fsh->m_hash);
-			}
-
-			for (uint8_t ii = 0; ii < _numStreams; ++ii)
-			{
-				murmur.add(_layouts[ii]->m_hash);
-			}
-
-			murmur.add(layout.m_attributes, sizeof(layout.m_attributes) );
-			murmur.add(_numInstanceData);
-			murmur.add(_depthClamp);
-			murmur.add(_depthBias);
-			murmur.add(_slopeScale);
-			murmur.add(_biasClamp);
-			murmur.add(frameBuffer.m_renderPassHashKey);
-			const uint32_t hash = murmur.end();
+			const uint32_t hash = pipelineHash(program, _state, _rgba, _stencil, _sampleMask, _numStreams, _layouts, _numInstanceData, _depthClamp, _depthBias, _slopeScale, _biasClamp, frameBuffer.m_renderPassHashKey);
 
 			VkPipeline pipeline = m_pipelineStateCache.find(hash);
 
@@ -5280,206 +6129,32 @@ VK_IMPORT_DEVICE
 				return pipeline;
 			}
 
-			VkPipelineColorBlendAttachmentState blendAttachmentState[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS];
-			VkPipelineColorBlendStateCreateInfo colorBlendState;
-			colorBlendState.pAttachments = blendAttachmentState;
-			setBlendState(colorBlendState, _fbh, _state, _rgba);
+			PipelineCreateVK pc;
+			pc.program         = &program;
+			pc.state           = _state;
+			pc.stencil         = _stencil;
+			pc.rgba            = _rgba;
+			pc.sampleMask      = _sampleMask;
+			pc.numStreams      = _numStreams;
+			pc.numInstanceData = _numInstanceData;
+			pc.depthClamp      = _depthClamp;
+			pc.depthBias       = _depthBias;
+			pc.slopeScale      = _slopeScale;
+			pc.biasClamp       = _biasClamp;
+			pc.numColorAttachments = NULL == frameBuffer.m_nwh ? frameBuffer.m_num : 1;
+			pc.samples         = frameBuffer.m_sampler.Sample;
+			pc.renderPass      = frameBuffer.m_renderPass;
 
-			VkPipelineInputAssemblyStateCreateInfo inputAssemblyState;
-			inputAssemblyState.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-			inputAssemblyState.pNext = NULL;
-			inputAssemblyState.flags = 0;
-			inputAssemblyState.topology = s_primInfo[(_state&BGFX_STATE_PT_MASK) >> BGFX_STATE_PT_SHIFT].m_topology;
-			inputAssemblyState.primitiveRestartEnable = (false
-				|| VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP == inputAssemblyState.topology
-				|| VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     == inputAssemblyState.topology
-				)
-				? VK_TRUE
-				: VK_FALSE
-				;
-
-			VkPipelineRasterizationStateCreateInfo rasterizationState;
-			setRasterizerState(rasterizationState, _state, m_wireframe, _depthClamp, _depthBias, _slopeScale, _biasClamp);
-
-			VkBaseInStructure* nextRasterizationState = (VkBaseInStructure*)&rasterizationState;
-
-			VkPipelineRasterizationConservativeStateCreateInfoEXT conservativeRasterizationState;
-			if (s_extension[Extension::EXT_conservative_rasterization].m_supported)
+			for (uint32_t ii = 0; ii < _numStreams; ++ii)
 			{
-				nextRasterizationState->pNext = (VkBaseInStructure*)&conservativeRasterizationState;
-				nextRasterizationState = (VkBaseInStructure*)&conservativeRasterizationState;
-				setConservativeRasterizerState(conservativeRasterizationState, _state);
+				pc.layouts[ii] = _layouts[ii];
 			}
 
-			VkPipelineRasterizationLineStateCreateInfoEXT lineRasterizationState;
-			if (m_lineAASupport)
-			{
-				nextRasterizationState->pNext = (VkBaseInStructure*)&lineRasterizationState;
-				nextRasterizationState = (VkBaseInStructure*)&lineRasterizationState;
-				setLineRasterizerState(lineRasterizationState, _state);
-			}
-
-			VkPipelineDepthStencilStateCreateInfo depthStencilState;
-			setDepthStencilState(depthStencilState, _state, _stencil);
-
-			VkVertexInputBindingDescription  inputBinding[BGFX_CONFIG_MAX_VERTEX_STREAMS + 1];
-			VkVertexInputAttributeDescription inputAttrib[Attrib::Count + BGFX_CONFIG_MAX_INSTANCE_DATA_COUNT];
-
-			VkPipelineVertexInputStateCreateInfo vertexInputState;
-			vertexInputState.pVertexBindingDescriptions   = inputBinding;
-			vertexInputState.pVertexAttributeDescriptions = inputAttrib;
-			setInputLayout(vertexInputState, _numStreams, _layouts, program, _numInstanceData);
-
-			const VkDynamicState dynamicStates[] =
-			{
-				VK_DYNAMIC_STATE_VIEWPORT,
-				VK_DYNAMIC_STATE_SCISSOR,
-				VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-				VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-				VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-				VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-				VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, // optional
-			};
-
-			VkPipelineDynamicStateCreateInfo dynamicState;
-			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-			dynamicState.pNext = NULL;
-			dynamicState.flags = 0;
-			dynamicState.dynamicStateCount = BX_COUNTOF(dynamicStates) -
-				(m_variableRateShadingSupported ? 0 : 1)
-				;
-			dynamicState.pDynamicStates = dynamicStates;
-
-			VkPipelineShaderStageCreateInfo shaderStages[2];
-			shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-			shaderStages[0].pNext = NULL;
-			shaderStages[0].flags = 0;
-			shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-			shaderStages[0].module = program.m_vsh->m_module;
-			shaderStages[0].pName  = "main";
-			shaderStages[0].pSpecializationInfo = NULL;
-
-			if (NULL != program.m_fsh)
-			{
-				shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-				shaderStages[1].pNext = NULL;
-				shaderStages[1].flags = 0;
-				shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-				shaderStages[1].module = program.m_fsh->m_module;
-				shaderStages[1].pName  = "main";
-				shaderStages[1].pSpecializationInfo = NULL;
-			}
-
-			VkPipelineViewportStateCreateInfo viewportState;
-			viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-			viewportState.pNext = NULL;
-			viewportState.flags = 0;
-			viewportState.viewportCount = 1;
-			viewportState.pViewports    = NULL;
-			viewportState.scissorCount  = 1;
-			viewportState.pScissors     = NULL;
-
-			VkPipelineMultisampleStateCreateInfo multisampleState;
-			multisampleState.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-			multisampleState.pNext = NULL;
-			multisampleState.flags = 0;
-			multisampleState.rasterizationSamples  = frameBuffer.m_sampler.Sample;
-			multisampleState.sampleShadingEnable   = VK_FALSE;
-			multisampleState.minSampleShading      = 0.0f;
-			const VkSampleMask sampleMask          = _sampleMask;
-			multisampleState.pSampleMask           = UINT32_MAX == _sampleMask ? NULL : &sampleMask;
-			multisampleState.alphaToCoverageEnable = !!(BGFX_STATE_BLEND_ALPHA_TO_COVERAGE & _state);
-			multisampleState.alphaToOneEnable      = VK_FALSE;
-
-			VkGraphicsPipelineCreateInfo graphicsPipeline;
-			graphicsPipeline.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-			graphicsPipeline.pNext = NULL;
-			graphicsPipeline.flags = 0;
-			graphicsPipeline.stageCount = NULL == program.m_fsh ? 1 : 2;
-			graphicsPipeline.pStages    = shaderStages;
-			graphicsPipeline.pVertexInputState   = &vertexInputState;
-			graphicsPipeline.pInputAssemblyState = &inputAssemblyState;
-			graphicsPipeline.pTessellationState  = NULL;
-			graphicsPipeline.pViewportState      = &viewportState;
-			graphicsPipeline.pRasterizationState = &rasterizationState;
-			graphicsPipeline.pMultisampleState   = &multisampleState;
-			graphicsPipeline.pDepthStencilState  = &depthStencilState;
-			graphicsPipeline.pColorBlendState    = &colorBlendState;
-			graphicsPipeline.pDynamicState       = &dynamicState;
-			graphicsPipeline.layout     = program.m_pipelineLayout;
-			graphicsPipeline.renderPass = frameBuffer.m_renderPass;
-			graphicsPipeline.subpass    = 0;
-			graphicsPipeline.basePipelineHandle = VK_NULL_HANDLE;
-			graphicsPipeline.basePipelineIndex  = 0;
-
-			uint32_t length = g_callback->cacheReadSize(hash);
-			bool cached = length > 0;
-
-			void* cachedData = NULL;
-
-			VkPipelineCacheCreateInfo pcci;
-			pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-			pcci.pNext = NULL;
-			pcci.flags = 0;
-			pcci.initialDataSize = 0;
-			pcci.pInitialData    = NULL;
-
-			if (cached)
-			{
-				cachedData = bx::alloc(g_allocator, length);
-				if (g_callback->cacheRead(hash, cachedData, length) )
-				{
-					BX_TRACE("Loading cached pipeline state (size %d).", length);
-					bx::MemoryReader reader(cachedData, length);
-
-					pcci.initialDataSize = (size_t)reader.remaining();
-					pcci.pInitialData    = reader.getDataPtr();
-				}
-			}
-
-			VkPipelineCache cache;
-			VK_CHECK(vkCreatePipelineCache(m_device, &pcci, m_allocatorCb, &cache) );
-
-			const VkResult result = vkCreateGraphicsPipelines(
-				  m_device
-				, cache
-				, 1
-				, &graphicsPipeline
-				, m_allocatorCb
-				, &pipeline
-				);
-
-			BGFX_FATAL(VK_SUCCESS == result && VK_NULL_HANDLE != pipeline
-				, Fatal::InvalidShader
-				, "Failed to create graphics PSO! vkCreateGraphicsPipelines failed %d: %s."
-				, result
-				, getName(result)
-				);
+			pipeline = createGraphicsPipeline(pc, hash, true);
 
 			m_pipelineStateCache.add(hash, pipeline);
 			pipelineMruAdd(key, pipeline);
-
-			size_t dataSize;
-			VK_CHECK(vkGetPipelineCacheData(m_device, cache, &dataSize, NULL) );
-
-			if (0 < dataSize)
-			{
-				if (length < dataSize)
-				{
-					cachedData = bx::realloc(g_allocator, cachedData, dataSize);
-				}
-
-				VK_CHECK(vkGetPipelineCacheData(m_device, cache, &dataSize, cachedData) );
-				g_callback->cacheWrite(hash, cachedData, (uint32_t)dataSize);
-			}
-
-			VK_CHECK(vkMergePipelineCaches(m_device, m_pipelineCache, 1, &cache) );
-			vkDestroy(cache);
-
-			if (NULL != cachedData)
-			{
-				bx::free(g_allocator, cachedData);
-			}
+			pipelineManifestRecord(hash, frameBuffer.m_renderPassHashKey, pc);
 
 			return pipeline;
 		}
@@ -8335,6 +9010,28 @@ VK_IMPORT_DEVICE
 		bool                                 m_dsCacheDirty   = true;
 
 		VkPipelineCache  m_pipelineCache;
+
+		// OpenSLRR (#737): pipelines built at load. Types above pipelineManifestRecord.
+		stl::unordered_map<uint32_t, RenderPassDescVK> m_renderPassDescs;
+		stl::vector<PipelineManifestEntryVK>    m_pmEntries;
+		stl::vector<uint8_t>                    m_pmState;
+		stl::unordered_map<uint32_t, uint32_t>  m_pmIndex;
+		uint32_t m_pmPending = 0;
+		uint32_t m_pmFrame   = 0;
+		uint32_t m_pmProgramSerial = 0;
+		uint32_t m_pmScanSerial    = 0;
+		bool     m_pmInit    = false;
+		bool     m_pmEnabled = false;
+		bool     m_pmDirty   = false;
+
+		bx::Thread    m_pmThread;
+		bx::Semaphore m_pmSem;
+		bx::Mutex     m_pmQueueMutex;
+		bx::Mutex     m_pmProgramMutex;
+		stl::vector<PipelinePrecreateJobVK> m_pmQueue;
+		bool     m_pmStop  = false;
+		uint32_t m_pmBuilt = 0;
+		int64_t  m_pmTime  = 0;
 
 		TimerQueryVK m_gpuTimer;
 		OcclusionQueryVK m_occlusionQuery;
@@ -15255,6 +15952,7 @@ void RendererContextVK::submit(Frame* _render, const ClearQuad& /*_clearQuad*/, 
 		m_occlusionQuery.flush(_render);
 
 		descriptorCacheBeginFrame(_render);
+		pipelineManifestFrame();
 		recordBeginFrame();
 
 		const bool recParallel = true
